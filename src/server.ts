@@ -84,8 +84,11 @@ async function rodarFollowups() {
   }
 }
 
-// Roda a cada minuto enquanto o servidor estiver acordado.
-setInterval(rodarFollowups, 60_000);
+// Roda periodicamente enquanto o servidor estiver acordado.
+// FOLLOWUP_INTERVALO_SEG=0 desliga (no plano grátis do Neon, consultar o banco a cada
+// minuto impede que ele hiberne e estoura a cota mensal; use só o agendador externo).
+const intervaloSeg = Number(process.env.FOLLOWUP_INTERVALO_SEG ?? 60);
+if (intervaloSeg > 0) setInterval(rodarFollowups, intervaloSeg * 1000);
 
 // Em hospedagem gratuita o servidor "dorme" sem tráfego. Um agendador externo
 // (ex.: cron-job.org) chama esta rota a cada 5-10 min: acorda o servidor e

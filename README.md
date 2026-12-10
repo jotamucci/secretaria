@@ -47,11 +47,11 @@ As tabelas são criadas automaticamente a cada inicialização.
 1. **Banco:** crie um projeto grátis em neon.com e copie a *connection string* (`postgres://...`).
 2. **Servidor:** em render.com, **New → Web Service**, escolha este repositório, plano **Free**.
    - Build: `npm ci` · Start: `npm start`
-   - Variáveis: `DATABASE_URL` (do Neon) e as do `.env.example`.
+   - Variáveis: `DATABASE_URL` (do Neon), `FOLLOWUP_INTERVALO_SEG=0` e as do `.env.example`.
    - O endereço fica no formato `secretaria-xxxx.onrender.com`.
-3. **Manter acordado:** o plano grátis do Render "dorme" depois de 15 minutos sem acesso, e acordar leva cerca de 1 minuto. Em cron-job.org, crie uma tarefa a cada 10 minutos chamando
+3. **Manter acordado:** o plano grátis do Render "dorme" depois de 15 minutos sem acesso, e acordar leva cerca de 1 minuto. Em cron-job.org, crie uma tarefa a cada 14 minutos chamando
    `https://SEU-ENDERECO/tarefas/followups?token=SEU_ADMIN_TOKEN`.
-   Isso mantém o servidor acordado e dispara os lembretes e follow-ups.
+   Isso mantém o servidor acordado e dispara os lembretes e follow-ups. Não use um intervalo menor: o banco grátis do Neon tem 100 horas de processamento por mês e só economiza quando hiberna (após 5 minutos parado).
 
 Não use isso com clientes pagantes: o plano grátis não tem garantia nem backup.
 
