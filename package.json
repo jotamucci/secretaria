@@ -4,8 +4,8 @@
   "description": "Secretária virtual no WhatsApp para escritórios de advocacia",
   "scripts": {
     "dev": "tsx watch src/server.ts",
-    "start": "tsx src/server.ts",
-    "migrate": "psql \"$DATABASE_URL\" -f db/schema.sql",
+    "start": "tsx src/migrar.ts && tsx src/server.ts",
+    "migrate": "tsx src/migrar.ts",
     "simular": "tsx src/simular.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"

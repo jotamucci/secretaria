@@ -24,13 +24,23 @@ npm install
 cp .env.example .env          # preencha as variáveis
 docker compose up -d          # sobe o Postgres local
 export $(grep -v '^#' .env | xargs)
-npm run migrate               # cria as tabelas
+npm run migrate               # cria as tabelas (o npm start também faz isso)
 
 npm run simular               # conversa pelo terminal (só precisa de ANTHROPIC_API_KEY)
 npm start                     # sobe o servidor do webhook na porta 3000
 ```
 
 Testes: `npm test`. Os testes de ponta a ponta usam um banco descartável: `TEST_DATABASE_URL=postgres://... npm test`.
+
+## Publicar no Railway
+
+1. Em railway.com, crie um projeto com **Deploy from GitHub repo** e escolha este repositório.
+2. No mesmo projeto, clique em **+ New → Database → PostgreSQL**.
+3. No serviço do app, abra **Variables** e adicione `DATABASE_URL` = `${{Postgres.DATABASE_URL}}`, além das variáveis do `.env.example`.
+4. Em **Settings → Networking**, clique em **Generate Domain**. Esse endereço + `/webhook` é o que você cadastra na Meta.
+5. Confira se `https://SEU_ENDERECO/saude` responde `{"ok":true}`.
+
+As tabelas são criadas automaticamente a cada inicialização.
 
 ## Cadastrar um escritório (por enquanto, via SQL)
 
