@@ -72,7 +72,7 @@ app.post("/admin/contatos/:id/retomar", async (req, reply) => {
 });
 
 let rodandoFollowups = false;
-setInterval(async () => {
+async function rodarFollowups() {
   if (rodandoFollowups) return;
   rodandoFollowups = true;
   try {
@@ -82,6 +82,20 @@ setInterval(async () => {
   } finally {
     rodandoFollowups = false;
   }
-}, 60_000);
+}
+
+// Roda a cada minuto enquanto o servidor estiver acordado.
+setInterval(rodarFollowups, 60_000);
+
+// Em hospedagem gratuita o servidor "dorme" sem tráfego. Um agendador externo
+// (ex.: cron-job.org) chama esta rota a cada 5-10 min: acorda o servidor e
+// dispara os follow-ups. Protegida por ADMIN_TOKEN (?token=... ou cabeçalho Bearer).
+app.get("/tarefas/followups", async (req, reply) => {
+  const token = process.env.ADMIN_TOKEN;
+  const recebido = (req.query as Record<string, string>).token ?? req.headers.authorization?.replace(/^Bearer /, "");
+  if (!token || recebido !== token) return reply.code(401).send();
+  await rodarFollowups();
+  return { ok: true };
+});
 
 await app.listen({ port: Number(process.env.PORT ?? 3000), host: "0.0.0.0" });
