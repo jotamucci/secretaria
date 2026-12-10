@@ -5,8 +5,19 @@ import type { Agendamento, Contato, Escritorio, Repositorio } from "./tipos.js";
 
 export const HORAS = 3_600_000;
 
+/** Recusa valores colados errado (com "psql", aspas, espaço ou "DATABASE_URL=" na frente). */
+export function validarDatabaseUrl(url: string | undefined): string {
+  if (!url) throw new Error("DATABASE_URL não definida");
+  if (!/^postgres(ql)?:\/\/[^\s'"]+$/.test(url))
+    throw new Error(
+      "DATABASE_URL inválida: o valor deve começar exatamente com postgresql:// e não pode ter espaços, aspas, " +
+        "\"psql\" ou \"DATABASE_URL=\" antes. Copie só a URL de conexão.",
+    );
+  return url;
+}
+
 export function criarPool(url: string) {
-  return new pg.Pool({ connectionString: url, max: 10 });
+  return new pg.Pool({ connectionString: validarDatabaseUrl(url), max: 10 });
 }
 
 export type Pool = pg.Pool;

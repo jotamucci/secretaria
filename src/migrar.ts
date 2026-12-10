@@ -3,9 +3,9 @@
 
 import { readFile } from "node:fs/promises";
 import pg from "pg";
+import { validarDatabaseUrl } from "./db.js";
 
-const url = process.env.DATABASE_URL;
-if (!url) throw new Error("DATABASE_URL não definida");
+const url = validarDatabaseUrl(process.env.DATABASE_URL);
 const sql = await readFile(new URL("../db/schema.sql", import.meta.url), "utf8");
 const cliente = new pg.Client({ connectionString: url });
 await cliente.connect();
