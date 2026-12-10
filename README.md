@@ -49,9 +49,9 @@ As tabelas são criadas automaticamente a cada inicialização.
    - Build: `npm ci` · Start: `npm start`
    - Variáveis: `DATABASE_URL` (do Neon), `FOLLOWUP_INTERVALO_SEG=0` e as do `.env.example`.
    - O endereço fica no formato `secretaria-xxxx.onrender.com`.
-3. **Manter acordado:** o plano grátis do Render "dorme" depois de 15 minutos sem acesso, e acordar leva cerca de 1 minuto. Em cron-job.org, crie uma tarefa a cada 14 minutos chamando
+3. **Manter acordado:** o plano grátis do Render "dorme" depois de 15 minutos sem acesso, e acordar leva cerca de 1 minuto. Em cron-job.org, crie uma tarefa a cada 10 minutos chamando
    `https://SEU-ENDERECO/tarefas/followups?token=SEU_ADMIN_TOKEN`.
-   Isso mantém o servidor acordado e dispara os lembretes e follow-ups. Não use um intervalo menor: o banco grátis do Neon tem 100 horas de processamento por mês e só economiza quando hiberna (após 5 minutos parado).
+   Isso mantém o servidor acordado e dispara os lembretes e follow-ups. O banco só é consultado no máximo a cada 25 minutos (`FOLLOWUP_ROTA_INTERVALO_SEG`), porque o Neon grátis tem 100 horas de processamento por mês e só economiza quando hiberna (após 5 minutos parado). Os lembretes podem sair até ~30 minutos depois do horário previsto.
 
 Não use isso com clientes pagantes: o plano grátis não tem garantia nem backup.
 

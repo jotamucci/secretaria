@@ -93,12 +93,19 @@ if (intervaloSeg > 0) setInterval(rodarFollowups, intervaloSeg * 1000);
 // Em hospedagem gratuita o servidor "dorme" sem tráfego. Um agendador externo
 // (ex.: cron-job.org) chama esta rota a cada 5-10 min: acorda o servidor e
 // dispara os follow-ups. Protegida por ADMIN_TOKEN (?token=... ou cabeçalho Bearer).
+const intervaloRotaSeg = Number(process.env.FOLLOWUP_ROTA_INTERVALO_SEG ?? 1500); // 25 min
+let ultimaRotaFollowups = 0;
 app.get("/tarefas/followups", async (req, reply) => {
   const token = process.env.ADMIN_TOKEN;
   const recebido = (req.query as Record<string, string>).token ?? req.headers.authorization?.replace(/^Bearer /, "");
   if (!token || recebido !== token) return reply.code(401).send();
+  // A rota pode ser chamada com frequência só para manter o servidor acordado; o banco
+  // só é consultado de tempos em tempos, para o Neon grátis poder hibernar entre uma vez e outra.
+  const agora = Date.now();
+  if (agora - ultimaRotaFollowups < intervaloRotaSeg * 1000) return { ok: true, followups: "aguardando" };
+  ultimaRotaFollowups = agora;
   await rodarFollowups();
-  return { ok: true };
+  return { ok: true, followups: "executados" };
 });
 
 await app.listen({ port: Number(process.env.PORT ?? 3000), host: "0.0.0.0" });
