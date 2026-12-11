@@ -1,7 +1,7 @@
 // Peças de HTML do painel. Renderizado no servidor, sem build de front-end.
 
-/** Nome do produto exibido no painel. Provisório: troque aqui quando a marca for definida. */
-export const MARCA = { nome: "Secretária Jurídica", sigla: "SJ" };
+/** Nome do produto exibido no painel. Para trocar a marca, mude só aqui. */
+export const MARCA = { nome: "Data Vênia", sigla: "DV" };
 
 /** Escapa texto para HTML. Todo valor vindo do banco ou do usuário passa por aqui. */
 export function h(v: unknown): string {
