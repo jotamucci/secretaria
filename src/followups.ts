@@ -1,27 +1,29 @@
 // Envio dos follow-ups agendados (lembretes, pós-consulta e retorno de leads).
-// Roda a cada minuto a partir do servidor.
+// Disparado pelo agendador externo (rota /tarefas/followups) ou por um timer interno.
 
-import { alertarAdvogado, TEMPLATES, type Dependencias } from "./atendimento.js";
+import { alertarAdvogado, type Dependencias } from "./atendimento.js";
 import { HORAS } from "./db.js";
 import { formatarDataHora } from "./horarios.js";
-import { dentroDaJanela24h } from "./whatsapp.js";
 
-const MAX_RETORNOS_LEAD = 2; // depois disso, para de insistir (Código de Ética da OAB e qualidade do número)
+const MAX_RETORNOS_LEAD = 2; // depois disso, para de insistir (Código de Ética da OAB e risco de bloqueio do número)
+const PAUSA_ENTRE_ENVIOS_MS = 3000; // envios em rajada aumentam o risco de bloqueio do número
 
-export async function processarFollowups(deps: Pick<Dependencias, "banco" | "whatsapp">, agora = new Date()) {
-  const { banco, whatsapp } = deps;
+export async function processarFollowups(
+  deps: Pick<Dependencias, "banco" | "canalPara">,
+  agora = new Date(),
+  pausaMs = PAUSA_ENTRE_ENVIOS_MS,
+) {
+  const { banco } = deps;
   for (const f of await banco.reservarFollowupsVencidos()) {
     try {
       const contato = await banco.contato(f.contato_id);
       const e = await banco.escritorioPorId(f.escritorio_id);
-      const nome = contato.nome?.split(" ")[0] ?? "tudo bem";
-      const enviarTexto = async (t: string) => {
-        const id = await whatsapp.enviarTexto(e.wa_phone_number_id, contato.wa_id, t);
+      const nome = contato.nome?.split(" ")[0];
+      const ola = nome ? `Olá, ${nome}!` : "Olá!";
+      const enviar = async (t: string) => {
+        const id = await deps.canalPara(e).enviarTexto(contato.wa_id, t);
         await banco.registrarMensagemSaida(contato.id, "bot", t, id);
-      };
-      const enviarTemplate = async (nomeTemplate: string, params: string[], registro: string) => {
-        const id = await whatsapp.enviarTemplate(e.wa_phone_number_id, contato.wa_id, nomeTemplate, params);
-        await banco.registrarMensagemSaida(contato.id, "bot", registro, id);
+        await new Promise((r) => setTimeout(r, pausaMs));
       };
 
       if (f.tipo === "lembrete_consulta" || f.tipo === "pos_consulta") {
@@ -33,12 +35,10 @@ export async function processarFollowups(deps: Pick<Dependencias, "banco" | "wha
         }
         if (f.tipo === "lembrete_consulta") {
           const quando = formatarDataHora(ag.inicio, e.fuso_offset);
-          const onde = ag.modalidade === "presencial" ? (e.endereco ?? "presencial") : "online, por videochamada";
-          await enviarTemplate(TEMPLATES.lembrete, [nome, e.advogado_nome, quando, onde],
-            `Lembrete: consulta com ${e.advogado_nome} ${quando} (${onde}).`);
+          const onde = ag.modalidade === "presencial" ? `no endereço ${e.endereco ?? "do escritório"}` : "online, por videochamada";
+          await enviar(`${ola} Passando para lembrar da sua consulta com ${e.advogado_nome}: ${quando}, ${onde}. Se precisar remarcar, é só me avisar por aqui.`);
         } else {
-          await enviarTemplate(TEMPLATES.posConsulta, [nome, e.advogado_nome],
-            `Mensagem pós-consulta enviada (dúvidas ou documentos podem ser enviados por aqui).`);
+          await enviar(`${ola} Esperamos que a consulta com ${e.advogado_nome} tenha sido útil. Se ficou alguma dúvida ou se precisar enviar documentos, pode mandar por aqui.`);
         }
         continue;
       }
@@ -54,14 +54,11 @@ export async function processarFollowups(deps: Pick<Dependencias, "banco" | "wha
         await banco.atualizarLead(contato.id, { status: "perdido" });
         continue;
       }
-      if (dentroDaJanela24h(contato.ultima_msg_cliente_em, agora)) {
-        await enviarTexto(
-          `Oi, ${nome}! Passando para saber se você ainda quer marcar a consulta com ${e.advogado_nome}. Se quiser, me diga um dia que funciona para você.`,
-        );
-      } else {
-        await enviarTemplate(TEMPLATES.retomar, [nome, e.advogado_nome],
-          `Retomada de contato enviada (template ${TEMPLATES.retomar}).`);
-      }
+      await enviar(
+        enviados === 1
+          ? `${ola} Passando para saber se você ainda quer marcar a consulta com ${e.advogado_nome}. Se quiser, me diga um dia que funciona para você.`
+          : `${ola} Só confirmando: ainda posso ajudar a marcar sua consulta? Se não for mais necessário, tudo bem, não vou insistir. Para não receber mais mensagens, responda SAIR.`,
+      );
       if (enviados < MAX_RETORNOS_LEAD) {
         await banco.agendarRetornoLead(e.id, contato.id, new Date(agora.getTime() + 72 * HORAS));
       } else {

@@ -1,12 +1,14 @@
-// Servidor HTTP: recebe o webhook do WhatsApp e dispara os follow-ups.
+// Servidor HTTP: recebe o webhook da Uazapi e dispara os follow-ups.
 
 import Anthropic from "@anthropic-ai/sdk";
 import Fastify from "fastify";
+import { randomBytes } from "node:crypto";
 import { Atendimento } from "./atendimento.js";
 import { AgendaBanco, GoogleAgenda } from "./calendario.js";
 import { Banco, criarPool } from "./db.js";
 import { processarFollowups } from "./followups.js";
-import { assinaturaValida, extrairMensagens, WhatsApp } from "./whatsapp.js";
+import type { Escritorio } from "./tipos.js";
+import { extrairMensagem, Uazapi } from "./uazapi.js";
 
 function exigir(nome: string): string {
   const v = process.env[nome];
@@ -16,57 +18,68 @@ function exigir(nome: string): string {
 
 const pool = criarPool(exigir("DATABASE_URL"));
 const banco = new Banco(pool);
-const whatsapp = new WhatsApp(exigir("WHATSAPP_TOKEN"), process.env.WHATSAPP_API_VERSION ?? "v23.0");
 const anthropic = new Anthropic(); // lê ANTHROPIC_API_KEY
-const appSecret = exigir("WHATSAPP_APP_SECRET");
-const verifyToken = exigir("WHATSAPP_VERIFY_TOKEN");
+const adminToken = exigir("ADMIN_TOKEN");
 const credGoogle = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+// Endereço público deste servidor. No Render, RENDER_EXTERNAL_URL já vem preenchida.
+const urlPublica = (process.env.PUBLIC_URL ?? process.env.RENDER_EXTERNAL_URL ?? "").replace(/\/+$/, "");
+
+function canalPara(e: Escritorio) {
+  if (!e.uazapi_url || !e.uazapi_token) throw new Error(`Escritório ${e.id} sem uazapi_url/uazapi_token`);
+  return new Uazapi(e.uazapi_url, e.uazapi_token);
+}
 
 const atendimento = new Atendimento({
   banco,
-  whatsapp,
   anthropic,
+  canalPara,
   agendaPara: (e) =>
     e.google_calendar_id && credGoogle ? new GoogleAgenda(credGoogle, e.google_calendar_id) : new AgendaBanco(pool, e.id),
 });
 
-const app = Fastify({ logger: { level: "info" } });
+const app = Fastify({ logger: { level: "info" }, bodyLimit: 5 * 1024 * 1024 });
 
-// Precisamos do corpo bruto para validar a assinatura da Meta.
-app.addContentTypeParser("application/json", { parseAs: "buffer" }, (_req, body, done) => done(null, body));
+const tokenValido = (req: { query: unknown; headers: Record<string, unknown> }) => {
+  const recebido = (req.query as Record<string, string>).token ?? String(req.headers.authorization ?? "").replace(/^Bearer /, "");
+  return recebido === adminToken;
+};
 
 app.get("/saude", async () => ({ ok: true }));
 
-// Verificação do webhook (feita uma vez, ao configurar na Meta).
-app.get("/webhook", async (req, reply) => {
-  const q = req.query as Record<string, string>;
-  if (q["hub.mode"] === "subscribe" && q["hub.verify_token"] === verifyToken) return reply.send(q["hub.challenge"]);
-  return reply.code(403).send();
+// Webhook da Uazapi. Cada escritório tem uma URL com um segredo próprio:
+// ela identifica o escritório e impede que terceiros enviem mensagens falsas.
+app.post("/webhook/uazapi/:segredo", async (req, reply) => {
+  const { segredo } = req.params as { segredo: string };
+  const escritorio = segredo.length >= 24 ? await banco.escritorioPorSegredo(segredo) : null;
+  if (!escritorio) return reply.code(404).send();
+  reply.code(200).send(); // responde na hora; processa em seguida
+  const msg = extrairMensagem(req.body);
+  if (msg) atendimento.receber(escritorio, msg).catch((err) => app.log.error(err, "falha ao receber mensagem"));
 });
 
-app.post("/webhook", async (req, reply) => {
-  const bruto = req.body as Buffer;
-  if (!assinaturaValida(bruto, req.headers["x-hub-signature-256"] as string | undefined, appSecret)) {
-    return reply.code(401).send();
+// Liga a instância da Uazapi deste escritório ao webhook deste servidor.
+// Pode ser aberta no navegador: /admin/escritorios/1/conectar?token=SEU_ADMIN_TOKEN
+app.get("/admin/escritorios/:id/conectar", async (req, reply) => {
+  if (!tokenValido(req)) return reply.code(401).send();
+  if (!urlPublica) return reply.code(500).send({ erro: "Defina PUBLIC_URL com o endereço público deste servidor" });
+  const id = Number((req.params as { id: string }).id);
+  let e = await banco.escritorioPorId(id);
+  if (!e) return reply.code(404).send({ erro: "escritório não encontrado" });
+  if (!e.webhook_segredo) {
+    await pool.query("UPDATE escritorios SET webhook_segredo = $2 WHERE id = $1", [id, randomBytes(24).toString("hex")]);
+    e = await banco.escritorioPorId(id);
   }
-  // Responde 200 na hora (a Meta reenvia se demorar) e processa em seguida.
-  reply.code(200).send();
-  let payload: unknown;
   try {
-    payload = JSON.parse(bruto.toString("utf8"));
-  } catch {
-    return;
+    await canalPara(e).configurarWebhook(`${urlPublica}/webhook/uazapi/${e.webhook_segredo}`);
+  } catch (err) {
+    return reply.code(502).send({ erro: err instanceof Error ? err.message : String(err) });
   }
-  for (const msg of extrairMensagens(payload)) {
-    atendimento.receber(msg).catch((err) => app.log.error(err, "falha ao receber mensagem"));
-  }
+  return { ok: true, mensagem: `Webhook configurado para o escritório ${e.nome}. Mande uma mensagem de teste para o número.` };
 });
 
-// Retomar a assistente numa conversa que o advogado assumiu.
-// (Provisório até existir o painel; protegido por ADMIN_TOKEN.)
-app.post("/admin/contatos/:id/retomar", async (req, reply) => {
-  const token = process.env.ADMIN_TOKEN;
-  if (!token || req.headers.authorization !== `Bearer ${token}`) return reply.code(401).send();
+// Retomar a assistente numa conversa pausada.
+app.get("/admin/contatos/:id/retomar", async (req, reply) => {
+  if (!tokenValido(req)) return reply.code(401).send();
   await banco.retomarBot(Number((req.params as { id: string }).id));
   return { ok: true };
 });
@@ -76,7 +89,7 @@ async function rodarFollowups() {
   if (rodandoFollowups) return;
   rodandoFollowups = true;
   try {
-    await processarFollowups({ banco, whatsapp });
+    await processarFollowups({ banco, canalPara });
   } catch (err) {
     app.log.error(err, "erro nos follow-ups");
   } finally {
@@ -91,16 +104,12 @@ const intervaloSeg = Number(process.env.FOLLOWUP_INTERVALO_SEG ?? 60);
 if (intervaloSeg > 0) setInterval(rodarFollowups, intervaloSeg * 1000);
 
 // Em hospedagem gratuita o servidor "dorme" sem tráfego. Um agendador externo
-// (ex.: cron-job.org) chama esta rota a cada 5-10 min: acorda o servidor e
-// dispara os follow-ups. Protegida por ADMIN_TOKEN (?token=... ou cabeçalho Bearer).
+// (ex.: cron-job.org) chama esta rota a cada 10 min: acorda o servidor e dispara
+// os follow-ups. O banco só é consultado no máximo a cada FOLLOWUP_ROTA_INTERVALO_SEG.
 const intervaloRotaSeg = Number(process.env.FOLLOWUP_ROTA_INTERVALO_SEG ?? 1500); // 25 min
 let ultimaRotaFollowups = 0;
 app.get("/tarefas/followups", async (req, reply) => {
-  const token = process.env.ADMIN_TOKEN;
-  const recebido = (req.query as Record<string, string>).token ?? req.headers.authorization?.replace(/^Bearer /, "");
-  if (!token || recebido !== token) return reply.code(401).send();
-  // A rota pode ser chamada com frequência só para manter o servidor acordado; o banco
-  // só é consultado de tempos em tempos, para o Neon grátis poder hibernar entre uma vez e outra.
+  if (!tokenValido(req)) return reply.code(401).send();
   const agora = Date.now();
   if (agora - ultimaRotaFollowups < intervaloRotaSeg * 1000) return { ok: true, followups: "aguardando" };
   ultimaRotaFollowups = agora;

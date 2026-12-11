@@ -2,12 +2,16 @@
 
 Assistente virtual para escritórios de advocacia. Ela atende no WhatsApp, entende o assunto, agenda a consulta e faz o follow-up de lembretes e de leads que sumiram. Quando o caso é urgente ou foge do script, passa a conversa para o advogado.
 
+O WhatsApp é conectado pela **Uazapi**, uma API não oficial. O número continua no celular do escritório: quando o advogado responde por lá, a assistente para de responder naquela conversa e só volta depois de `retomar_bot_horas` (padrão: 12h) sem mensagens dele.
+
+> **Risco:** APIs não oficiais violam os termos do WhatsApp, e o número pode ser bloqueado ou banido. Cada escritório precisa ser avisado disso por escrito antes de conectar o número. Para reduzir o risco, o sistema não atende grupos, não faz disparo em massa, espaça os envios de follow-up e limita a 2 os retornos para leads.
+
 ## O que já funciona
 
 | Parte | Arquivo | O que faz |
 |---|---|---|
-| Webhook do WhatsApp | `src/server.ts`, `src/whatsapp.ts` | Recebe mensagens pela API oficial da Meta, confere a assinatura e ignora reenvios |
-| Atendimento | `src/atendimento.ts` | Junta mensagens em sequência, trata SAIR (opt-out), áudio e conversa pausada |
+| WhatsApp (Uazapi) | `src/server.ts`, `src/uazapi.ts` | Recebe mensagens por webhook (URL secreta por escritório) e ignora reenvios, grupos e ecos |
+| Atendimento | `src/atendimento.ts` | Junta mensagens em sequência, trata SAIR (opt-out), áudio, conversa pausada e advogado respondendo pelo celular |
 | Agente (Claude) | `src/agente.ts`, `src/prompt.ts` | Conversa e usa 6 ferramentas: registrar lead, consultar horários, agendar, listar, cancelar, transferir |
 | Agenda | `src/calendario.ts`, `src/horarios.ts` | Google Calendar (ou só o banco), expediente, antecedência mínima, sem horários inventados |
 | Follow-up | `src/followups.ts` | Lembrete 24h antes, mensagem pós-consulta, até 2 retornos para lead que não respondeu |
@@ -37,7 +41,7 @@ Testes: `npm test`. Os testes de ponta a ponta usam um banco descartável: `TEST
 1. Em railway.com, crie um projeto com **Deploy from GitHub repo** e escolha este repositório.
 2. No mesmo projeto, clique em **+ New → Database → PostgreSQL**.
 3. No serviço do app, abra **Variables** e adicione `DATABASE_URL` = `${{Postgres.DATABASE_URL}}`, além das variáveis do `.env.example`.
-4. Em **Settings → Networking**, clique em **Generate Domain**. Esse endereço + `/webhook` é o que você cadastra na Meta.
+4. Em **Settings → Networking**, clique em **Generate Domain** e coloque esse endereço em `PUBLIC_URL`.
 5. Confira se `https://SEU_ENDERECO/saude` responde `{"ok":true}`.
 
 As tabelas são criadas automaticamente a cada inicialização.
@@ -47,7 +51,7 @@ As tabelas são criadas automaticamente a cada inicialização.
 1. **Banco:** crie um projeto grátis em neon.com e copie a *connection string* (`postgres://...`).
 2. **Servidor:** em render.com, **New → Web Service**, escolha este repositório, plano **Free**.
    - Build: `npm ci` · Start: `npm start`
-   - Variáveis: `DATABASE_URL` (do Neon), `FOLLOWUP_INTERVALO_SEG=0` e as do `.env.example`.
+   - Variáveis: `DATABASE_URL` (do Neon), `ANTHROPIC_API_KEY`, `ADMIN_TOKEN` e `FOLLOWUP_INTERVALO_SEG=0`.
    - O endereço fica no formato `secretaria-xxxx.onrender.com`.
 3. **Manter acordado:** o plano grátis do Render "dorme" depois de 15 minutos sem acesso, e acordar leva cerca de 1 minuto. Em cron-job.org, crie uma tarefa a cada 10 minutos chamando
    `https://SEU-ENDERECO/tarefas/followups?token=SEU_ADMIN_TOKEN`.
@@ -58,39 +62,34 @@ Não use isso com clientes pagantes: o plano grátis não tem garantia nem backu
 ## Cadastrar um escritório (por enquanto, via SQL)
 
 ```sql
-INSERT INTO escritorios (nome, advogado_nome, advogado_whatsapp, wa_phone_number_id, areas_atuacao,
-                         endereco, horarios, google_calendar_id)
-VALUES ('Souza Advocacia', 'Dra. Ana Souza', '5511999999999', '<PHONE_NUMBER_ID da Meta>',
+INSERT INTO escritorios (nome, advogado_nome, advogado_whatsapp, areas_atuacao, endereco, horarios,
+                         uazapi_url, uazapi_token)
+VALUES ('Souza Advocacia', 'Dra. Ana Souza', '5511999999999',
         'direito trabalhista e previdenciário', 'Av. Paulista, 1000, sala 52',
         '{"1":[["09:00","12:00"],["14:00","18:00"]],"3":[["09:00","12:00"]]}',
-        'agenda-da-ana@gmail.com');
+        'https://seuservidor.uazapi.com', 'TOKEN_DA_INSTANCIA')
+RETURNING id;
 ```
 
-Dias da semana: 0 = domingo ... 6 = sábado. Para usar o Google Calendar, o advogado compartilha a agenda com o e-mail da conta de serviço, com a permissão "Fazer alterações nos eventos".
+Dias da semana: 0 = domingo ... 6 = sábado. `advogado_whatsapp` é o celular **pessoal** do advogado, que recebe os alertas; não use o mesmo número do escritório. Para usar o Google Calendar, o advogado compartilha a agenda com o e-mail da conta de serviço, com a permissão "Fazer alterações nos eventos".
 
-## Configuração na Meta
+## Conectar a Uazapi
 
-1. Crie um app em developers.facebook.com, adicione o produto WhatsApp e gere um token de usuário do sistema.
-2. Configure o webhook: URL `https://SEU_DOMINIO/webhook`, token de verificação igual a `WHATSAPP_VERIFY_TOKEN`, e assine o campo `messages`.
-3. Submeta estes modelos (templates) em português (`pt_BR`). Sem aprovação, lembretes e retornos fora da janela de 24h não saem:
-
-| Nome | Categoria | Texto sugerido |
-|---|---|---|
-| `lembrete_consulta` | Utilidade | Olá, {{1}}! Lembrete da sua consulta com {{2}}: {{3}} ({{4}}). Se precisar remarcar, é só responder esta mensagem. |
-| `pos_consulta` | Utilidade | Olá, {{1}}! Obrigado pela consulta com {{2}}. Se ficou alguma dúvida ou precisar enviar documentos, é só responder por aqui. |
-| `retomar_contato` | Marketing | Olá, {{1}}! Aqui é a assistente virtual do escritório de {{2}}. Você ainda gostaria de agendar uma consulta? Se não quiser mais receber mensagens, responda SAIR. |
-| `alerta_advogado` | Utilidade | Alerta da assistente virtual: {{1}} |
-
-4. Para vender a vários escritórios, você precisa virar **Tech Provider** na Meta e implementar o *Embedded Signup*, para que cada escritório conecte o próprio número. Isso ainda não está no código.
+1. Na Uazapi, crie uma instância e conecte o WhatsApp do escritório pelo QR code.
+2. Anote a URL do servidor (ex.: `https://seuservidor.uazapi.com`) e o **token da instância**.
+3. Cadastre o escritório no banco (seção acima), preenchendo `uazapi_url` e `uazapi_token`.
+4. No navegador, abra `https://SEU-SERVIDOR/admin/escritorios/ID/conectar?token=SEU_ADMIN_TOKEN`, trocando `ID` pelo número do escritório. Isso configura o webhook da instância apontando para este servidor.
+5. De outro celular, mande uma mensagem para o número do escritório.
 
 ## O que falta antes de vender (em ordem de prioridade)
 
-1. **Painel do advogado.** Hoje, quando a assistente transfere uma conversa, o advogado recebe um alerta mas não tem onde responder: com a API oficial, o número não fica no celular, a não ser que você use o modo de coexistência com o app WhatsApp Business. O painel precisa mostrar as conversas, permitir responder, assumir e devolver para a assistente, e editar a ficha do lead.
-2. **Onboarding self-service.** Embedded Signup da Meta, conexão com o Google por OAuth (em vez de conta de serviço) e cadastro de expediente sem SQL.
-3. **LGPD.** Termos de uso e contrato de operador de dados com cada escritório, política de retenção (apagar conversas após X meses), registro de consentimento e criptografia do banco.
-4. **Transcrição de áudio.** No Brasil, muita gente manda áudio. Hoje a assistente pede para a pessoa escrever.
-5. **Cobrança** (assinatura) e **métricas** (leads, agendamentos, comparecimento).
-6. **Deploy.** Servidor com HTTPS (Railway, Render, Fly.io) e Postgres gerenciado.
+1. **Termo de ciência do risco** de bloqueio do número, assinado por cada escritório.
+2. **Painel do advogado** para ver leads, agendamentos e a ficha de cada contato (as conversas ele já responde pelo celular).
+3. **Onboarding self-service:** conectar o QR code da Uazapi, o Google por OAuth (em vez de conta de serviço) e cadastrar expediente sem SQL.
+4. **LGPD.** Termos de uso e contrato de operador de dados com cada escritório, política de retenção (apagar conversas após X meses), registro de consentimento e criptografia do banco.
+5. **Transcrição de áudio.** No Brasil, muita gente manda áudio. Hoje a assistente pede para a pessoa escrever.
+6. **Cobrança** (assinatura) e **métricas** (leads, agendamentos, comparecimento).
+7. **Criptografar** o `uazapi_token` no banco.
 
 ## Limitações conhecidas
 

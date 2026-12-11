@@ -31,8 +31,8 @@ export interface MensagemHistorico {
 export class Banco implements Repositorio {
   constructor(private pool: Pool) {}
 
-  async escritorioPorNumero(phoneNumberId: string): Promise<Escritorio | null> {
-    const r = await this.pool.query("SELECT * FROM escritorios WHERE wa_phone_number_id = $1 AND ativo", [phoneNumberId]);
+  async escritorioPorSegredo(segredo: string): Promise<Escritorio | null> {
+    const r = await this.pool.query("SELECT * FROM escritorios WHERE webhook_segredo = $1 AND ativo", [segredo]);
     return r.rows[0] ?? null;
   }
 
@@ -92,6 +92,26 @@ export class Banco implements Repositorio {
         "UPDATE followups SET status = 'cancelado' WHERE contato_id = $1 AND tipo IN ('lead_sem_resposta','pos_consulta') AND status = 'pendente'",
         [contatoId],
       );
+  }
+
+  /** O advogado mandou mensagem pelo celular: grava e pausa a assistente nessa conversa. */
+  async registrarMensagemHumano(contatoId: number, texto: string, waMessageId: string, quando: Date): Promise<boolean> {
+    const r = await this.pool.query(
+      `INSERT INTO mensagens (contato_id, autor, texto, wa_message_id, criado_em) VALUES ($1, 'humano', $2, $3, $4)
+       ON CONFLICT (wa_message_id) DO NOTHING RETURNING id`,
+      [contatoId, texto, waMessageId, quando],
+    );
+    if (!r.rowCount) return false;
+    await this.pool.query(
+      `UPDATE contatos SET ultima_msg_humano_em = $2, bot_pausado = TRUE, motivo_pausa = 'advogado respondeu pelo celular'
+       WHERE id = $1`,
+      [contatoId, quando],
+    );
+    await this.pool.query(
+      "UPDATE followups SET status = 'cancelado' WHERE contato_id = $1 AND tipo = 'lead_sem_resposta' AND status = 'pendente'",
+      [contatoId],
+    );
+    return true;
   }
 
   async retomarBot(contatoId: number) {
@@ -166,7 +186,8 @@ export class Banco implements Repositorio {
   }
 
   async pausarBot(contatoId: number, motivo: string) {
-    await this.pool.query("UPDATE contatos SET bot_pausado = TRUE, motivo_pausa = $2 WHERE id = $1", [contatoId, motivo]);
+    // Pausa por transferência só termina quando o advogado responder (zera a marca da última resposta dele).
+    await this.pool.query("UPDATE contatos SET bot_pausado = TRUE, motivo_pausa = $2, ultima_msg_humano_em = NULL WHERE id = $1", [contatoId, motivo]);
   }
 
   // ---- Follow-up ----

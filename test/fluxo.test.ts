@@ -1,4 +1,4 @@
-// Testes de ponta a ponta com Postgres real e WhatsApp/Claude falsos.
+// Testes de ponta a ponta com Postgres real e Uazapi/Claude falsos.
 // Rodam só com TEST_DATABASE_URL definido (um banco descartável, com db/schema.sql aplicado).
 
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
@@ -6,16 +6,16 @@ import { Atendimento } from "../src/atendimento.js";
 import { AgendaBanco } from "../src/calendario.js";
 import { Banco, criarPool } from "../src/db.js";
 import { processarFollowups } from "../src/followups.js";
-import type { MensagemRecebida } from "../src/whatsapp.js";
+import type { Escritorio } from "../src/tipos.js";
+import type { MensagemRecebida } from "../src/uazapi.js";
 
 const url = process.env.TEST_DATABASE_URL;
 const d = url ? describe : describe.skip;
 
-class WhatsAppFalso {
-  enviados: Array<{ para: string; texto?: string; template?: string; params?: string[] }> = [];
-  async enviarTexto(_pn: string, para: string, texto: string) { this.enviados.push({ para, texto }); return `out${this.enviados.length}`; }
-  async enviarTemplate(_pn: string, para: string, template: string, params: string[]) { this.enviados.push({ para, template, params }); return `out${this.enviados.length}`; }
-  async marcarLidaDigitando() {}
+class CanalFalso {
+  enviados: Array<{ para: string; texto: string }> = [];
+  async enviarTexto(para: string, texto: string) { this.enviados.push({ para, texto }); return `out${this.enviados.length}-${Date.now()}`; }
+  async digitando() {}
 }
 
 /** Claude falso: executa as chamadas de ferramenta roteirizadas e devolve um texto. */
@@ -39,10 +39,12 @@ d("fluxo completo", () => {
   const pool = criarPool(url!);
   const banco = new Banco(pool);
   let escritorioId: number;
+  let escritorio: Escritorio;
   let seq = 0;
-  const msg = (texto: string | null, tipo = "text"): MensagemRecebida => ({
-    phoneNumberId: "PN-TESTE", de: "5511988887777", nomePerfil: "Maria", waMessageId: `in${++seq}-${Date.now()}`,
-    timestamp: new Date(), tipo, texto,
+  const msg = (texto: string | null, extra: Partial<MensagemRecebida> = {}): MensagemRecebida => ({
+    chatId: "5511988887777", waMessageId: `in${++seq}-${Date.now()}`, timestamp: new Date(),
+    tipo: texto ? "texto" : "midia", tipoOriginal: texto ? "Conversation" : "AudioMessage", texto,
+    doProprioNumero: false, enviadaPelaApi: false, grupo: false, ...extra,
   });
 
   beforeEach(async () => {
@@ -50,17 +52,18 @@ d("fluxo completo", () => {
     // Expediente todos os dias, 08h-20h, para o teste não depender do dia em que roda.
     const todos = Object.fromEntries([0, 1, 2, 3, 4, 5, 6].map((i) => [String(i), [["08:00", "20:00"]]]));
     const r = await pool.query(
-      `INSERT INTO escritorios (nome, advogado_nome, wa_phone_number_id, areas_atuacao, endereco, horarios)
-       VALUES ('Souza Advocacia', 'Dra. Ana', 'PN-TESTE', 'trabalhista', 'Rua A, 1', $1) RETURNING id`,
+      `INSERT INTO escritorios (nome, advogado_nome, advogado_whatsapp, areas_atuacao, endereco, horarios, uazapi_url, uazapi_token)
+       VALUES ('Souza Advocacia', 'Dra. Ana', '5511900000000', 'trabalhista', 'Rua A, 1', $1, 'https://x.uazapi.com', 'tok') RETURNING id`,
       [JSON.stringify(todos)],
     );
     escritorioId = r.rows[0].id;
+    escritorio = await banco.escritorioPorId(escritorioId);
   });
   afterAll(() => pool.end());
 
   function montar(client: any) {
-    const wa = new WhatsAppFalso();
-    const at = new Atendimento({ banco, whatsapp: wa as any, anthropic: client, agendaPara: (e) => new AgendaBanco(pool, e.id) }, 20);
+    const wa = new CanalFalso();
+    const at = new Atendimento({ banco, canalPara: () => wa, anthropic: client, agendaPara: (e) => new AgendaBanco(pool, e.id) }, 20);
     return { wa, at };
   }
 
@@ -68,8 +71,8 @@ d("fluxo completo", () => {
     const { client } = claudeFalso(() => [{ ferramenta: "registrar_lead", args: { nome: "Maria", area_direito: "trabalhista" } }]);
     const { wa, at } = montar(client);
     const m = msg("Oi, fui demitida");
-    await at.receber(m);
-    await at.receber(m); // a Meta reenviou
+    await at.receber(escritorio, m);
+    await at.receber(escritorio, m); // a Meta reenviou
     await at.ocioso();
     expect(wa.enviados).toEqual([{ para: "5511988887777", texto: "Olá! Sou a assistente virtual." }]);
     const c = (await pool.query("SELECT * FROM contatos")).rows[0];
@@ -82,9 +85,9 @@ d("fluxo completo", () => {
     let chamadas = 0;
     const { client } = claudeFalso(() => { chamadas++; return []; });
     const { wa, at } = montar(client);
-    await at.receber(msg("Oi"));
-    await at.receber(msg("tudo bem?"));
-    await at.receber(msg("queria marcar uma consulta"));
+    await at.receber(escritorio, msg("Oi"));
+    await at.receber(escritorio, msg("tudo bem?"));
+    await at.receber(escritorio, msg("queria marcar uma consulta"));
     await at.ocioso();
     expect(chamadas).toBe(1);
     expect(wa.enviados).toHaveLength(1);
@@ -97,7 +100,7 @@ d("fluxo completo", () => {
       { ferramenta: "agendar_consulta", args: { inicio: "2020-01-01T10:00:00-03:00", modalidade: "presencial", nome_cliente: "Maria" } },
     ]);
     const { at } = montar(client);
-    await at.receber(msg("quero marcar"));
+    await at.receber(escritorio, msg("quero marcar"));
     await at.ocioso();
     expect(resultados[1]).toMatch(/não está mais disponível/); // horário inventado é recusado
 
@@ -105,7 +108,7 @@ d("fluxo completo", () => {
     horario = resultados[0].split("\n")[1].split(" = ")[0];
     const fake2 = claudeFalso(() => [{ ferramenta: "agendar_consulta", args: { inicio: horario, modalidade: "presencial", nome_cliente: "Maria Silva" } }]);
     const { at: at2 } = montar(fake2.client);
-    await at2.receber(msg("pode ser esse"));
+    await at2.receber(escritorio, msg("pode ser esse"));
     await at2.ocioso();
     expect(fake2.resultados[0]).toMatch(/^Agendado/);
     const tipos = (await pool.query("SELECT tipo, status FROM followups ORDER BY tipo")).rows;
@@ -120,7 +123,7 @@ d("fluxo completo", () => {
     // Mesmo horário de novo: recusado
     const fake3 = claudeFalso(() => [{ ferramenta: "agendar_consulta", args: { inicio: horario, modalidade: "presencial", nome_cliente: "Outro" } }]);
     const { at: at3 } = montar(fake3.client);
-    await at3.receber(msg("e outro no mesmo horário"));
+    await at3.receber(escritorio, msg("e outro no mesmo horário"));
     await at3.ocioso();
     expect(fake3.resultados[0]).toMatch(/não está mais disponível/);
   });
@@ -128,36 +131,36 @@ d("fluxo completo", () => {
   it("SAIR desliga follow-ups; transferência pausa a assistente; áudio pede texto", async () => {
     const { client } = claudeFalso(() => [{ ferramenta: "transferir_para_advogado", args: { motivo: "audiência amanhã", urgente: true } }], "Vou passar para a Dra. Ana.");
     const { wa, at } = montar(client);
-    await at.receber(msg(null, "audio"));
+    await at.receber(escritorio, msg(null));
     expect(wa.enviados.at(-1)?.texto).toMatch(/não consigo ouvir áudios/);
 
-    await at.receber(msg("Tenho audiência amanhã"));
+    await at.receber(escritorio, msg("Tenho audiência amanhã"));
     await at.ocioso();
     const c = (await pool.query("SELECT bot_pausado, urgente FROM contatos")).rows[0];
     expect(c).toEqual({ bot_pausado: true, urgente: true });
     const antes = wa.enviados.length;
-    await at.receber(msg("alô?"));
+    await at.receber(escritorio, msg("alô?"));
     await at.ocioso();
     expect(wa.enviados.length).toBe(antes); // pausada: não responde
 
-    await at.receber(msg("SAIR"));
+    await at.receber(escritorio, msg("SAIR"));
     expect((await pool.query("SELECT opt_out FROM contatos")).rows[0].opt_out).toBe(true);
   });
 
   it("follow-up de lead: texto livre na janela, template fora dela, e para depois de 2", async () => {
     const c = await banco.obterOuCriarContato(escritorioId, "5511777766666");
     await banco.atualizarLead(c.id, { nome: "João Pereira", status: "qualificado" });
-    const wa = new WhatsAppFalso();
-    const deps = { banco, whatsapp: wa as any };
+    const wa = new CanalFalso();
+    const deps = { banco, canalPara: () => wa };
 
     await pool.query("UPDATE contatos SET ultima_msg_cliente_em = now() - interval '22 hours' WHERE id = $1", [c.id]);
     await banco.agendarRetornoLead(escritorioId, c.id, new Date(Date.now() - 1000));
-    await processarFollowups(deps);
-    expect(wa.enviados[0].texto).toMatch(/^Oi, João!/);
+    await processarFollowups(deps, new Date(), 0);
+    expect(wa.enviados[0].texto).toMatch(/^Olá, João! Passando para saber/);
 
     await pool.query("UPDATE followups SET executar_em = now() - interval '1 minute' WHERE status = 'pendente'");
-    await processarFollowups(deps, new Date(Date.now() + 72 * 3_600_000));
-    expect(wa.enviados[1]).toMatchObject({ template: "retomar_contato", params: ["João", "Dra. Ana"] });
+    await processarFollowups(deps, new Date(Date.now() + 72 * 3_600_000), 0);
+    expect(wa.enviados[1].texto).toMatch(/responda SAIR/);
 
     expect((await pool.query("SELECT count(*)::int n FROM followups WHERE status = 'pendente'")).rows[0].n).toBe(0);
     expect((await pool.query("SELECT status FROM contatos WHERE id = $1", [c.id])).rows[0].status).toBe("perdido");
@@ -169,8 +172,44 @@ d("fluxo completo", () => {
     const ag = await banco.criarAgendamento({ escritorioId, contatoId: c.id, inicio, fim: new Date(inicio.getTime() + 3_600_000), modalidade: "online", googleEventId: null });
     await banco.cancelarAgendamento(c.id, ag.id);
     await pool.query("UPDATE followups SET executar_em = now() - interval '1 minute', status = 'pendente' WHERE agendamento_id = $1", [ag.id]);
-    const wa = new WhatsAppFalso();
-    await processarFollowups({ banco, whatsapp: wa as any });
+    const wa = new CanalFalso();
+    await processarFollowups({ banco, canalPara: () => wa }, new Date(), 0);
     expect(wa.enviados).toHaveLength(0);
+  });
+
+  it("advogado respondendo pelo celular pausa a assistente; ela volta depois do prazo", async () => {
+    let chamadas = 0;
+    const { client } = claudeFalso(() => { chamadas++; return []; });
+    const { wa, at } = montar(client);
+    await at.receber(escritorio, msg("Oi"));
+    await at.ocioso();
+    expect(chamadas).toBe(1);
+
+    await at.receber(escritorio, msg("Oi Maria, aqui é a Dra. Ana", { doProprioNumero: true }));
+    const c = (await pool.query("SELECT bot_pausado, ultima_msg_humano_em FROM contatos")).rows[0];
+    expect(c.bot_pausado).toBe(true);
+    expect((await pool.query("SELECT autor FROM mensagens ORDER BY id DESC LIMIT 1")).rows[0].autor).toBe("humano");
+
+    await at.receber(escritorio, msg("obrigada doutora"));
+    await at.ocioso();
+    expect(chamadas).toBe(1); // em silêncio enquanto o advogado conduz
+
+    await pool.query("UPDATE contatos SET ultima_msg_humano_em = now() - interval '13 hours'");
+    await at.receber(escritorio, msg("Oi de novo"));
+    await at.ocioso();
+    expect(chamadas).toBe(2); // pausa expirou
+    expect(wa.enviados.length).toBe(2);
+  });
+
+  it("ignora grupos, ecos do próprio sistema e conversa com o advogado", async () => {
+    let chamadas = 0;
+    const { client } = claudeFalso(() => { chamadas++; return []; });
+    const { at } = montar(client);
+    await at.receber(escritorio, msg("oi grupo", { grupo: true }));
+    await at.receber(escritorio, msg("eco", { doProprioNumero: true, enviadaPelaApi: true }));
+    await at.receber(escritorio, msg("oi", { chatId: "5511900000000" }));
+    await at.ocioso();
+    expect(chamadas).toBe(0);
+    expect((await pool.query("SELECT count(*)::int n FROM contatos")).rows[0].n).toBe(0);
   });
 });

@@ -79,3 +79,17 @@ CREATE TABLE IF NOT EXISTS followups (
   criado_em           TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 CREATE INDEX IF NOT EXISTS followups_pendentes_idx ON followups (executar_em) WHERE status = 'pendente';
+
+-- ---------------------------------------------------------------------------
+-- v2: troca da API oficial da Meta pela Uazapi (alterações idempotentes)
+-- ---------------------------------------------------------------------------
+ALTER TABLE escritorios ALTER COLUMN wa_phone_number_id DROP NOT NULL;
+ALTER TABLE escritorios ADD COLUMN IF NOT EXISTS uazapi_url TEXT;          -- ex.: https://seuservidor.uazapi.com
+ALTER TABLE escritorios ADD COLUMN IF NOT EXISTS uazapi_token TEXT;        -- token da instância (sensível)
+ALTER TABLE escritorios ADD COLUMN IF NOT EXISTS webhook_segredo TEXT;     -- parte secreta da URL do webhook
+ALTER TABLE escritorios ADD COLUMN IF NOT EXISTS retomar_bot_horas INTEGER NOT NULL DEFAULT 12;
+CREATE UNIQUE INDEX IF NOT EXISTS escritorios_webhook_segredo ON escritorios (webhook_segredo);
+
+-- Quando o advogado responde pelo celular, a assistente se cala naquela conversa
+-- até passar retomar_bot_horas sem mensagens dele.
+ALTER TABLE contatos ADD COLUMN IF NOT EXISTS ultima_msg_humano_em TIMESTAMPTZ;

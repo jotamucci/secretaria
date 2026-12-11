@@ -1,27 +1,19 @@
 // Orquestra uma mensagem recebida: grava, aplica regras fixas (opt-out, pausa,
-// áudio), agrupa mensagens em sequência e chama o agente.
+// áudio, advogado respondendo pelo celular), agrupa mensagens em sequência e chama o agente.
 
 import type Anthropic from "@anthropic-ai/sdk";
 import { responder } from "./agente.js";
 import { HORAS, type Banco, type MensagemHistorico } from "./db.js";
 import type { Agenda, Escritorio } from "./tipos.js";
-import { dividirEmMensagens, type MensagemRecebida, type WhatsApp } from "./whatsapp.js";
+import { dividirEmMensagens, type Canal, type MensagemRecebida } from "./uazapi.js";
 
 const ESPERA_AGRUPAR_MS = 4000; // pessoas mandam várias mensagens seguidas; responde uma vez só
 const PALAVRAS_SAIR = /^\s*(sair|parar|pare|stop|n[aã]o quero mais( mensagens)?|cancelar mensagens)\s*[.!]*\s*$/i;
-const TIPOS_MIDIA = new Set(["audio", "voice", "image", "video", "document"]);
-
-export const TEMPLATES = {
-  lembrete: "lembrete_consulta", // {{1}} nome, {{2}} advogado, {{3}} data/hora, {{4}} local
-  posConsulta: "pos_consulta", // {{1}} nome, {{2}} advogado
-  retomar: "retomar_contato", // {{1}} nome, {{2}} advogado
-  alerta: "alerta_advogado", // {{1}} texto do alerta
-};
 
 export interface Dependencias {
   banco: Banco;
-  whatsapp: WhatsApp;
   anthropic: Anthropic;
+  canalPara: (e: Escritorio) => Canal;
   agendaPara: (e: Escritorio) => Agenda;
 }
 
@@ -35,12 +27,11 @@ export function montarHistorico(hist: MensagemHistorico[]): Anthropic.Beta.BetaM
   return msgs;
 }
 
-export async function alertarAdvogado(deps: Pick<Dependencias, "whatsapp">, e: Escritorio, texto: string) {
+export async function alertarAdvogado(deps: Pick<Dependencias, "canalPara">, e: Escritorio, texto: string) {
   console.log(`[alerta ${e.nome}] ${texto}`);
   if (!e.advogado_whatsapp) return;
   try {
-    // Template: o número pessoal do advogado quase nunca está dentro da janela de 24h.
-    await deps.whatsapp.enviarTemplate(e.wa_phone_number_id, e.advogado_whatsapp, TEMPLATES.alerta, [texto.replace(/\s+/g, " ")]);
+    await deps.canalPara(e).enviarTexto(e.advogado_whatsapp, `🔔 Assistente virtual: ${texto}`);
   } catch (err) {
     console.error("[alerta] falha ao avisar o advogado:", err);
   }
@@ -52,26 +43,34 @@ export class Atendimento {
 
   constructor(private deps: Dependencias, private esperaAgruparMs = ESPERA_AGRUPAR_MS) {}
 
-  /** Aguarda o processamento pendente de um contato (usado nos testes). */
+  /** Aguarda o processamento pendente (usado nos testes). */
   async ocioso(): Promise<void> {
     while (this.timers.size || this.filas.size) await new Promise((r) => setTimeout(r, 10));
   }
 
-  async receber(msg: MensagemRecebida): Promise<void> {
-    const { banco, whatsapp } = this.deps;
-    const escritorio = await banco.escritorioPorNumero(msg.phoneNumberId);
-    if (!escritorio) return console.warn(`[webhook] número ${msg.phoneNumberId} sem escritório cadastrado`);
+  async receber(escritorio: Escritorio, msg: MensagemRecebida): Promise<void> {
+    const { banco } = this.deps;
+    if (msg.grupo || msg.enviadaPelaApi) return; // grupos não são atendidos; ecos do próprio sistema são ignorados
+    if (escritorio.advogado_whatsapp && msg.chatId === escritorio.advogado_whatsapp) return; // conversa com o próprio advogado
 
-    const contato = await banco.obterOuCriarContato(escritorio.id, msg.de);
-    const midia = TIPOS_MIDIA.has(msg.tipo);
-    const texto = msg.texto ?? (midia ? `[enviou ${msg.tipo}]` : null);
-    if (!texto) return; // figurinhas, reações etc.
+    const contato = await banco.obterOuCriarContato(escritorio.id, msg.chatId);
+
+    // O advogado respondeu pelo celular: registra e a assistente sai de cena nessa conversa.
+    if (msg.doProprioNumero) {
+      if (msg.texto) await banco.registrarMensagemHumano(contato.id, msg.texto, msg.waMessageId, msg.timestamp);
+      else await banco.registrarMensagemHumano(contato.id, `[enviou ${msg.tipoOriginal || "mídia"}]`, msg.waMessageId, msg.timestamp);
+      return;
+    }
+
+    const texto = msg.texto ?? (msg.tipo === "midia" ? `[enviou ${msg.tipoOriginal}]` : null);
+    if (!texto) return; // reações, figurinhas soltas, chamadas etc.
 
     const nova = await banco.registrarMensagemCliente(contato.id, texto, msg.waMessageId, msg.timestamp);
     if (!nova) return; // reenvio do mesmo webhook
 
+    const canal = this.deps.canalPara(escritorio);
     const enviar = async (t: string) => {
-      const id = await whatsapp.enviarTexto(escritorio.wa_phone_number_id, contato.wa_id, t);
+      const id = await canal.enviarTexto(contato.wa_id, t);
       await banco.registrarMensagemSaida(contato.id, "bot", t, id);
     };
 
@@ -81,9 +80,15 @@ export class Atendimento {
     }
     if (contato.opt_out && msg.texto) await banco.definirOptOut(contato.id, false); // voltou a falar por conta própria
 
-    if (contato.bot_pausado) return; // o advogado assumiu esta conversa
+    if (contato.bot_pausado) {
+      // Pausa por resposta do advogado expira depois de um tempo sem ele escrever.
+      const limite = Date.now() - escritorio.retomar_bot_horas * HORAS;
+      const pausaDoAdvogado = contato.ultima_msg_humano_em != null;
+      if (!pausaDoAdvogado || contato.ultima_msg_humano_em!.getTime() > limite) return;
+      await banco.retomarBot(contato.id);
+    }
 
-    if (midia) {
+    if (msg.tipo === "midia") {
       return enviar("Por aqui eu ainda não consigo ouvir áudios nem abrir arquivos. Pode me escrever em texto, por favor?");
     }
 
@@ -95,7 +100,7 @@ export class Atendimento {
         this.timers.delete(contato.id);
         const anterior = this.filas.get(contato.id) ?? Promise.resolve();
         const atual = anterior
-          .then(() => this.processar(escritorio, contato.id, msg.waMessageId))
+          .then(() => this.processar(escritorio, contato.id))
           .catch((err) => console.error("[atendimento] erro:", err))
           .finally(() => {
             if (this.filas.get(contato.id) === atual) this.filas.delete(contato.id);
@@ -105,12 +110,13 @@ export class Atendimento {
     );
   }
 
-  private async processar(escritorio: Escritorio, contatoId: number, ultimaWaMessageId: string) {
-    const { banco, whatsapp, anthropic } = this.deps;
+  private async processar(escritorio: Escritorio, contatoId: number) {
+    const { banco, anthropic } = this.deps;
     const contato = await banco.contato(contatoId);
-    if (contato.bot_pausado) return;
+    if (contato.bot_pausado) return; // o advogado pode ter assumido enquanto esperávamos
 
-    await whatsapp.marcarLidaDigitando(escritorio.wa_phone_number_id, ultimaWaMessageId);
+    const canal = this.deps.canalPara(escritorio);
+    await canal.digitando(contato.wa_id);
     const hist = await banco.historico(contatoId);
     const agora = new Date();
     const conversaNova = !hist.some((m) => m.autor === "bot" && agora.getTime() - m.criado_em.getTime() < 12 * HORAS);
@@ -127,14 +133,17 @@ export class Atendimento {
       efeitos: { alertarAdvogado: (t) => alertarAdvogado(this.deps, escritorio, t) },
     });
 
+    // Se o advogado escreveu enquanto a resposta era gerada, ela é descartada.
+    if ((await banco.contato(contatoId)).bot_pausado && !transferido) return;
+
     if (texto) {
       for (const parte of dividirEmMensagens(texto)) {
-        const id = await whatsapp.enviarTexto(escritorio.wa_phone_number_id, contato.wa_id, parte);
+        const id = await canal.enviarTexto(contato.wa_id, parte);
         await banco.registrarMensagemSaida(contatoId, "bot", parte, id);
       }
     }
 
-    // Lead que ainda não agendou: um retorno em ~22h (ainda dentro da janela de 24h, texto livre e sem custo de template).
+    // Lead que ainda não agendou: um retorno no dia seguinte.
     const atualizado = await banco.contato(contatoId);
     if (!transferido && !atualizado.opt_out && (atualizado.status === "novo" || atualizado.status === "qualificado")) {
       await banco.agendarRetornoLead(escritorio.id, contatoId, new Date(Date.now() + 22 * HORAS));

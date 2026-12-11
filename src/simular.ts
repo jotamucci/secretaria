@@ -6,7 +6,7 @@ import Anthropic from "@anthropic-ai/sdk";
 import { createInterface } from "node:readline/promises";
 import { responder } from "./agente.js";
 import { AgendaMemoria } from "./calendario.js";
-import { dividirEmMensagens } from "./whatsapp.js";
+import { dividirEmMensagens } from "./uazapi.js";
 import type { Agendamento, Contato, Escritorio, Repositorio } from "./tipos.js";
 
 const escritorio: Escritorio = {
@@ -14,7 +14,10 @@ const escritorio: Escritorio = {
   nome: "Souza Advocacia",
   advogado_nome: "Dra. Ana Souza",
   advogado_whatsapp: null,
-  wa_phone_number_id: "simulador",
+  uazapi_url: null,
+  uazapi_token: null,
+  webhook_segredo: null,
+  retomar_bot_horas: 12,
   areas_atuacao: "direito trabalhista e previdenciário (INSS)",
   endereco: "Av. Paulista, 1000, sala 52, São Paulo",
   atende_online: true,

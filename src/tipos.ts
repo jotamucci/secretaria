@@ -7,7 +7,10 @@ export interface Escritorio {
   nome: string;
   advogado_nome: string;
   advogado_whatsapp: string | null;
-  wa_phone_number_id: string;
+  uazapi_url: string | null;
+  uazapi_token: string | null;
+  webhook_segredo: string | null;
+  retomar_bot_horas: number;
   areas_atuacao: string;
   endereco: string | null;
   atende_online: boolean;
@@ -32,7 +35,9 @@ export interface Contato {
   urgente: boolean;
   opt_out: boolean;
   bot_pausado: boolean;
+  motivo_pausa?: string | null;
   ultima_msg_cliente_em: Date | null;
+  ultima_msg_humano_em?: Date | null;
 }
 
 export interface Agendamento {
