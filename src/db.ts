@@ -28,8 +28,23 @@ export interface MensagemHistorico {
   criado_em: Date;
 }
 
+export interface OpcoesBanco {
+  /** Avisado quando um lembrete ao advogado é programado (o servidor usa para não chegar atrasado). */
+  aoProgramarLembreteAdvogado?: (quando: Date) => void;
+}
+
+/** Programa o lembrete ao advogado de uma consulta, se o escritório o usa e ainda há tempo. Retorna o horário ou null. */
+const SQL_LEMBRETE_ADVOGADO = `
+  INSERT INTO followups (escritorio_id, contato_id, agendamento_id, tipo, executar_em)
+  SELECT a.escritorio_id, a.contato_id, a.id, 'lembrete_advogado', a.inicio - make_interval(mins => e.lembrete_advogado_min)
+  FROM agendamentos a JOIN escritorios e ON e.id = a.escritorio_id
+  WHERE a.id = $1 AND a.status = 'agendado' AND e.lembrete_advogado_min > 0
+    AND a.inicio - make_interval(mins => e.lembrete_advogado_min) > now()
+    AND NOT EXISTS (SELECT 1 FROM followups f WHERE f.agendamento_id = a.id AND f.tipo = 'lembrete_advogado' AND f.status <> 'cancelado')
+  RETURNING executar_em`;
+
 export class Banco implements Repositorio {
-  constructor(private pool: Pool) {}
+  constructor(private pool: Pool, private opcoes: OpcoesBanco = {}) {}
 
   async escritorioPorSegredo(segredo: string): Promise<Escritorio | null> {
     const r = await this.pool.query("SELECT * FROM escritorios WHERE webhook_segredo = $1 AND ativo", [segredo]);
@@ -160,11 +175,13 @@ export class Banco implements Repositorio {
         "INSERT INTO followups (escritorio_id, contato_id, agendamento_id, tipo, executar_em) VALUES ($1, $2, $3, 'pos_consulta', $4)",
         [a.escritorioId, a.contatoId, ag.id, new Date(a.fim.getTime() + 2 * HORAS)],
       );
+      const lembreteAdv = await cli.query(SQL_LEMBRETE_ADVOGADO, [ag.id]);
       await cli.query(
         "UPDATE followups SET status = 'cancelado' WHERE contato_id = $1 AND tipo = 'lead_sem_resposta' AND status = 'pendente'",
         [a.contatoId],
       );
       await cli.query("COMMIT");
+      if (lembreteAdv.rows[0]) this.opcoes.aoProgramarLembreteAdvogado?.(lembreteAdv.rows[0].executar_em);
       return ag;
     } catch (e: any) {
       await cli.query("ROLLBACK");
@@ -227,6 +244,31 @@ export class Banco implements Repositorio {
 
   async marcarFollowup(id: number, status: "enviado" | "cancelado" | "falhou", erro?: string) {
     await this.pool.query("UPDATE followups SET status = $2, erro = $3 WHERE id = $1", [id, status, erro ?? null]);
+  }
+
+  /**
+   * Refaz os lembretes ao advogado ainda não enviados de um escritório, depois que
+   * a antecedência (ou o liga/desliga) mudou no painel.
+   */
+  async reprogramarLembretesAdvogado(escritorioId: number) {
+    await this.pool.query(
+      "DELETE FROM followups WHERE escritorio_id = $1 AND tipo = 'lembrete_advogado' AND status = 'pendente'",
+      [escritorioId],
+    );
+    const ags = await this.pool.query(
+      "SELECT id FROM agendamentos WHERE escritorio_id = $1 AND status = 'agendado' AND inicio > now()",
+      [escritorioId],
+    );
+    for (const { id } of ags.rows) {
+      const r = await this.pool.query(SQL_LEMBRETE_ADVOGADO, [id]);
+      if (r.rows[0]) this.opcoes.aoProgramarLembreteAdvogado?.(r.rows[0].executar_em);
+    }
+  }
+
+  /** Horário do próximo lembrete ao advogado ainda pendente (null se não há). */
+  async proximoLembreteAdvogado(): Promise<Date | null> {
+    const r = await this.pool.query("SELECT min(executar_em) AS m FROM followups WHERE tipo = 'lembrete_advogado' AND status = 'pendente'");
+    return r.rows[0]?.m ?? null;
   }
 
   async agendamento(id: number): Promise<(Agendamento & { contato_id: number }) | null> {

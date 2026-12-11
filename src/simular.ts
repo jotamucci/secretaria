@@ -24,6 +24,7 @@ const escritorio: Escritorio = {
   atende_online: true,
   duracao_consulta_min: 60,
   antecedencia_min_horas: 2,
+  lembrete_advogado_min: 15,
   horarios: { "1": [["09:00", "12:00"], ["14:00", "18:00"]], "2": [["14:00", "18:00"]], "3": [["09:00", "12:00"], ["14:00", "18:00"]], "4": [["14:00", "18:00"]], "5": [["09:00", "12:00"]] },
   fuso_offset: "-03:00",
   google_calendar_id: null,

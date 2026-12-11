@@ -17,6 +17,7 @@ export interface Escritorio {
   atende_online: boolean;
   duracao_consulta_min: number;
   antecedencia_min_horas: number;
+  lembrete_advogado_min: number; // minutos antes da consulta; 0 = desligado
   horarios: Horarios;
   fuso_offset: string; // "-03:00"
   google_calendar_id: string | null;

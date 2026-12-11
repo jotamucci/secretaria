@@ -10,9 +10,12 @@ import type { Escritorio } from "../tipos.js";
 import type { Uazapi } from "../uazapi.js";
 import { DIAS_SEMANA, horariosParaTexto, lerFormularioEscritorio } from "./formulario.js";
 import {
-  avatar, chaveDia, corStatus, dataHora, h, hora, icone, nomeStatus, pagina, paginaLogin, relativo, rotuloDia,
+  avatar, chaveDia, corStatus, dataHora, h, hora, icone, MARCA, nomeStatus, pagina, paginaLogin, relativo, rotuloDia,
   seloStatus, STATUS_CONTATO, topo, vazio,
 } from "./html.js";
+import type { Push } from "../push.js";
+import { lerInscricao } from "../push.js";
+import { caminhoPublicoPwa, cartaoNotificacoes, iconePng, manifesto, serviceWorker, TAMANHOS_ICONE } from "./pwa.js";
 import { graficoFunil, graficoHoras, graficoSemanas, inicioDaSemana, resumir } from "./relatorios.js";
 import { cookieSaida, criarCookie, LimiteTentativas, senhaConfere, sessaoValida } from "./sessao.js";
 
@@ -27,6 +30,8 @@ export interface DepsPainel {
   ultimaChamadaAgendador: () => number | null;
   /** Situação da integração com o Google Agenda (conta de serviço). */
   google?: { email: string | null; erro: string | null; testar: (calendarId: string) => Promise<void> };
+  /** Notificações push do painel instalado no celular (null sem PUBLIC_URL https). */
+  push?: Push | null;
 }
 
 type Req = FastifyRequest;
@@ -63,7 +68,7 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
   // Exige login em tudo sob /painel, menos a tela de login.
   // Em POST, confere também a origem (proteção contra formulários de outros sites).
   app.addHook("onRequest", async (req, rep) => {
-    if (!req.url.startsWith("/painel") || req.url.startsWith("/painel/login")) return;
+    if (!req.url.startsWith("/painel") || req.url.startsWith("/painel/login") || caminhoPublicoPwa(req.url)) return;
     if (!sessaoValida(d.adminToken, req.headers.cookie)) return rep.redirect("/painel/login", 303);
     if (req.method === "POST") {
       const origem = req.headers.origin;
@@ -72,6 +77,35 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
   });
 
   app.get("/", async (_req, rep) => rep.redirect("/painel", 303));
+
+  // ---------------- App na tela inicial (PWA) e push ----------------
+  app.get("/painel/manifest.webmanifest", async (_req, rep) => rep.type("application/manifest+json").send(manifesto(MARCA.nome)));
+  app.get("/painel/sw.js", async (_req, rep) =>
+    rep
+      .type("text/javascript")
+      .header("Cache-Control", "no-cache")
+      .header("Service-Worker-Allowed", "/painel") // escopo "/painel" inclui a própria página inicial do painel
+      .send(serviceWorker(MARCA.nome)),
+  );
+  const icones = new Map<number, Buffer>();
+  for (const lado of TAMANHOS_ICONE) {
+    app.get(`/painel/icone-${lado}.png`, async (_req, rep) => {
+      if (!icones.has(lado)) icones.set(lado, iconePng(lado));
+      return rep.type("image/png").header("Cache-Control", "public, max-age=86400").send(icones.get(lado));
+    });
+  }
+  app.post("/painel/push/inscrever", async (req, rep) => {
+    if (!d.push) return rep.code(503).send({ erro: "push indisponível" });
+    const sub = lerInscricao(req.body);
+    if (!sub) return rep.code(400).send({ erro: "inscrição inválida" });
+    await d.push.inscrever(sub, String(req.headers["user-agent"] ?? "") || null);
+    return { ok: true };
+  });
+  app.post("/painel/push/teste", async (_req, rep) => {
+    if (!d.push) return rep.code(503).send({ erro: "push indisponível" });
+    const aceitos = await d.push.enviarParaTodos({ titulo: "Teste de lembrete", corpo: "As notificações do painel estão funcionando.", tag: "teste", validadeSeg: 300 });
+    return { ok: true, aceitos };
+  });
 
   // ---------------- Login ----------------
   app.get("/painel/login", async (req, rep) => {
@@ -240,7 +274,12 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
 </div>
 <div class="cartao"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><h2 style="margin:0">Situação do sistema</h2>
 ${problemas ? `<span class="selo erro">${problemas} ${problemas === 1 ? "item precisa" : "itens precisam"} de atenção</span>` : '<span class="selo ok">Tudo funcionando</span>'}</div>
-<div style="margin-top:6px">${linhas}</div></div>`,
+<div style="margin-top:6px">${linhas}</div></div>
+${cartaoNotificacoes({
+  disponivel: !!d.push,
+  aparelhos: d.push ? await d.push.quantidade().catch(() => 0) : 0,
+  chavePublica: d.push ? (await d.push.chavesVapid().catch(() => null))?.publica ?? null : null,
+})}`,
     });
   });
 
@@ -409,7 +448,7 @@ ${fichas || vazio(dica, "leads")}${todos.length > MAX ? `<div class="suave" styl
     const fus = (await d.pool.query(`
       SELECT f.*, c.nome, c.wa_id, e.fuso_offset FROM followups f JOIN contatos c ON c.id = f.contato_id JOIN escritorios e ON e.id = f.escritorio_id
       WHERE f.status = 'pendente' ORDER BY f.executar_em LIMIT 100`)).rows;
-    const tipos: Record<string, string> = { lembrete_consulta: "Lembrete da consulta", pos_consulta: "Mensagem pós-consulta", lead_sem_resposta: "Retorno ao lead" };
+    const tipos: Record<string, string> = { lembrete_consulta: "Lembrete da consulta", pos_consulta: "Mensagem pós-consulta", lead_sem_resposta: "Retorno ao lead", lembrete_advogado: "Lembrete ao advogado" };
     const agora = new Date();
     const hojeChave = chaveDia(agora);
     const terminou = (a: any) => new Date(a.fim) < agora;
@@ -616,6 +655,8 @@ ${secao(3, "Horários", "Quando a assistente pode marcar consultas. Use <b>09:00
   <div><label>Duração da consulta (minutos)</label><input name="duracao_consulta_min" type="number" min="15" value="${v(e?.duracao_consulta_min ?? 60)}"></div>
   <div><label>Antecedência mínima (horas)</label><input name="antecedencia_min_horas" type="number" min="0" value="${v(e?.antecedencia_min_horas ?? 2)}"></div>
 </div>
+<label>Lembrar o advogado antes da consulta (minutos)</label><input name="lembrete_advogado_min" type="number" min="0" max="240" value="${v(e?.lembrete_advogado_min ?? 15)}" style="max-width:200px">
+<div class="ajuda">0 desliga. Chega como notificação no celular com o painel instalado (veja a página Início) ou, sem isso, no WhatsApp pessoal do advogado.</div>
 <label>Google Agenda (opcional)</label><input name="google_calendar_id" value="${v(e?.google_calendar_id)}" placeholder="agenda-da-ana@gmail.com">
 <div class="ajuda">E-mail da agenda do advogado. ${d.google?.email
   ? `Antes, compartilhe essa agenda com <b>${h(d.google.email)}</b> com a permissão "Fazer alterações nos eventos".`
@@ -648,11 +689,12 @@ ${secao(5, "WhatsApp", "Dados da instância na Uazapi.", `
     }
     const r = await d.pool.query(
       `INSERT INTO escritorios (nome, advogado_nome, advogado_whatsapp, areas_atuacao, endereco, atende_online, duracao_consulta_min,
-         antecedencia_min_horas, horarios, instrucoes_extras, uazapi_url, uazapi_token, google_calendar_id, retomar_bot_horas, ativo, webhook_segredo)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16) RETURNING id`,
+         antecedencia_min_horas, horarios, instrucoes_extras, uazapi_url, uazapi_token, google_calendar_id, retomar_bot_horas, ativo, webhook_segredo,
+         lembrete_advogado_min)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id`,
       [dados.nome, dados.advogado_nome, dados.advogado_whatsapp, dados.areas_atuacao, dados.endereco, dados.atende_online, dados.duracao_consulta_min,
        dados.antecedencia_min_horas, JSON.stringify(dados.horarios), dados.instrucoes_extras, dados.uazapi_url, dados.uazapi_token ?? null,
-       dados.google_calendar_id, dados.retomar_bot_horas, dados.ativo, randomBytes(24).toString("hex")],
+       dados.google_calendar_id, dados.retomar_bot_horas, dados.ativo, randomBytes(24).toString("hex"), dados.lembrete_advogado_min],
     );
     return redirecionar(rep, `/painel/escritorios/${r.rows[0].id}`, "Escritório cadastrado. Agora clique em Conectar WhatsApp.");
   });
@@ -698,12 +740,14 @@ ${formularioEscritorio(e, `/painel/escritorios/${e.id}`)}`,
       `UPDATE escritorios SET nome=$2, advogado_nome=$3, advogado_whatsapp=$4, areas_atuacao=$5, endereco=$6, atende_online=$7,
          duracao_consulta_min=$8, antecedencia_min_horas=$9, horarios=$10, instrucoes_extras=$11, uazapi_url=$12,
          uazapi_token=COALESCE($13, uazapi_token), google_calendar_id=$14, retomar_bot_horas=$15, ativo=$16,
-         webhook_segredo=COALESCE(webhook_segredo, $17)
+         webhook_segredo=COALESCE(webhook_segredo, $17), lembrete_advogado_min=$18
        WHERE id=$1`,
       [id, dados.nome, dados.advogado_nome, dados.advogado_whatsapp, dados.areas_atuacao, dados.endereco, dados.atende_online,
        dados.duracao_consulta_min, dados.antecedencia_min_horas, JSON.stringify(dados.horarios), dados.instrucoes_extras, dados.uazapi_url,
-       dados.uazapi_token ?? null, dados.google_calendar_id, dados.retomar_bot_horas, dados.ativo, randomBytes(24).toString("hex")],
+       dados.uazapi_token ?? null, dados.google_calendar_id, dados.retomar_bot_horas, dados.ativo, randomBytes(24).toString("hex"),
+       dados.lembrete_advogado_min],
     );
+    await d.banco.reprogramarLembretesAdvogado(id); // a antecedência pode ter mudado
     return redirecionar(rep, `/painel/escritorios/${id}`, "Alterações salvas.");
   });
 
@@ -744,6 +788,7 @@ function formParaEscritorio(f: Record<string, string>): Partial<Escritorio> & { 
     nome: f.nome, advogado_nome: f.advogado_nome, advogado_whatsapp: f.advogado_whatsapp, areas_atuacao: f.areas_atuacao,
     endereco: f.endereco, atende_online: f.atende_online === "on", duracao_consulta_min: Number(f.duracao_consulta_min) || 60,
     antecedencia_min_horas: Number(f.antecedencia_min_horas) || 2, instrucoes_extras: f.instrucoes_extras,
+    lembrete_advogado_min: f.lembrete_advogado_min === "" || f.lembrete_advogado_min == null ? 15 : Number(f.lembrete_advogado_min),
     uazapi_url: f.uazapi_url, google_calendar_id: f.google_calendar_id, retomar_bot_horas: Number(f.retomar_bot_horas) || 12,
     ativo: f.ativo === "on",
   };

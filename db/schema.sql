@@ -93,3 +93,36 @@ CREATE UNIQUE INDEX IF NOT EXISTS escritorios_webhook_segredo ON escritorios (we
 -- Quando o advogado responde pelo celular, a assistente se cala naquela conversa
 -- até passar retomar_bot_horas sem mensagens dele.
 ALTER TABLE contatos ADD COLUMN IF NOT EXISTS ultima_msg_humano_em TIMESTAMPTZ;
+
+-- ---------------------------------------------------------------------------
+-- v3: lembrete ao advogado minutos antes de cada consulta (WhatsApp pessoal)
+-- ---------------------------------------------------------------------------
+ALTER TABLE escritorios ADD COLUMN IF NOT EXISTS lembrete_advogado_min INTEGER NOT NULL DEFAULT 15; -- 0 = desligado
+ALTER TABLE followups DROP CONSTRAINT IF EXISTS followups_tipo_check;
+ALTER TABLE followups ADD CONSTRAINT followups_tipo_check
+  CHECK (tipo IN ('lembrete_consulta','pos_consulta','lead_sem_resposta','lembrete_advogado'));
+-- No máximo um lembrete pendente ao advogado por consulta.
+CREATE UNIQUE INDEX IF NOT EXISTS followups_lembrete_advogado_unico
+  ON followups (agendamento_id) WHERE tipo = 'lembrete_advogado' AND status = 'pendente';
+-- Consultas futuras que já existiam antes desta versão também ganham o lembrete.
+INSERT INTO followups (escritorio_id, contato_id, agendamento_id, tipo, executar_em)
+SELECT a.escritorio_id, a.contato_id, a.id, 'lembrete_advogado', a.inicio - make_interval(mins => e.lembrete_advogado_min)
+FROM agendamentos a JOIN escritorios e ON e.id = a.escritorio_id
+WHERE a.status = 'agendado' AND e.lembrete_advogado_min > 0
+  AND a.inicio - make_interval(mins => e.lembrete_advogado_min) > now()
+  AND NOT EXISTS (SELECT 1 FROM followups f WHERE f.agendamento_id = a.id AND f.tipo = 'lembrete_advogado');
+
+-- Notificações push do painel instalado como app (PWA). Uma linha por aparelho.
+CREATE TABLE IF NOT EXISTS push_inscricoes (
+  id                  SERIAL PRIMARY KEY,
+  endpoint            TEXT NOT NULL UNIQUE,
+  p256dh              TEXT NOT NULL,
+  auth                TEXT NOT NULL,
+  aparelho            TEXT,                    -- user-agent resumido, só para exibir
+  criado_em           TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+-- Configurações geradas pelo próprio sistema (ex.: chaves VAPID do push).
+CREATE TABLE IF NOT EXISTS configuracoes (
+  chave               TEXT PRIMARY KEY,
+  valor               TEXT NOT NULL
+);
