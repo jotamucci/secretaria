@@ -9,7 +9,10 @@ import { offsetEmMinutos } from "../horarios.js";
 import type { Escritorio } from "../tipos.js";
 import type { Uazapi } from "../uazapi.js";
 import { DIAS_SEMANA, horariosParaTexto, lerFormularioEscritorio } from "./formulario.js";
-import { dataHora, h, nomeStatus, pagina, seloStatus, STATUS_CONTATO } from "./html.js";
+import {
+  avatar, chaveDia, corStatus, dataHora, h, hora, icone, nomeStatus, pagina, paginaLogin, relativo, rotuloDia,
+  seloStatus, STATUS_CONTATO, topo, vazio,
+} from "./html.js";
 import { cookieSaida, criarCookie, LimiteTentativas, senhaConfere, sessaoValida } from "./sessao.js";
 
 export interface DepsPainel {
@@ -64,16 +67,7 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
   // ---------------- Login ----------------
   app.get("/painel/login", async (req, rep) => {
     rep.type("text/html");
-    return pagina({
-      titulo: "Entrar",
-      semMenu: true,
-      aviso: avisoDe(req),
-      corpo: `<div class="login cartao"><h1>Secretária · Painel</h1>
-<form method="post" action="/painel/login"><label for="senha">Senha</label>
-<input id="senha" name="senha" type="password" autofocus required>
-<p class="suave">É o mesmo valor do ADMIN_TOKEN cadastrado no Render.</p>
-<div class="acoes"><button>Entrar</button></div></form></div>`,
-    });
+    return paginaLogin(avisoDe(req));
   });
 
   app.post("/painel/login", async (req, rep) => {
@@ -166,11 +160,13 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
       }
     }
 
-    const icone = (ok: boolean | null) => (ok === true ? "✅" : ok === false ? "❌" : "⚠️");
+    const marca = (ok: boolean | null) =>
+      ok === true ? '<span class="marcador ok">✓</span>' : ok === false ? '<span class="marcador erro">✕</span>' : '<span class="marcador alerta">!</span>';
     // Todo "detalhe" já é HTML: as partes dinâmicas são escapadas com h() ao montar cada item.
     const linhas = itens
-      .map((i) => `<div class="check"><span class="icone">${icone(i.ok)}</span><div><strong>${i.titulo}</strong><div class="suave">${i.detalhe}</div></div></div>`)
+      .map((i) => `<div class="check">${marca(i.ok)}<div><strong>${i.titulo}</strong><div class="suave">${i.detalhe}</div></div></div>`)
       .join("");
+    const problemas = itens.filter((i) => i.ok === false).length;
 
     const n = (await d.pool
       .query(`SELECT
@@ -180,67 +176,110 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
         (SELECT count(*) FROM contatos WHERE bot_pausado)::int pausados`)
       .catch(() => ({ rows: [{}] }))).rows[0] as Record<string, number>;
 
+    const cartaoNumero = (href: string, valor: number | undefined, rotulo: string) =>
+      `<a class="numero" href="${href}"><b>${valor ?? 0}</b><span>${rotulo}</span></a>`;
+
     rep.type("text/html");
     return pagina({
       titulo: "Início",
       ativo: "inicio",
       aviso: avisoDe(req),
-      corpo: `<h1>Início</h1>
-<div class="cartao"><h2 style="margin-top:0">Situação do sistema</h2>${linhas}</div>
-<div class="cartao"><h2 style="margin-top:0">Resumo</h2>
-<p>${n.contatos ?? 0} contatos · <a href="/painel/leads">${n.leads ?? 0} leads em aberto</a> · <a href="/painel/agenda">${n.consultas ?? 0} consultas marcadas</a> · <a href="/painel/conversas?filtro=pausadas">${n.pausados ?? 0} conversas com a assistente pausada</a></p></div>`,
+      corpo: `${topo("Início", "Visão geral do atendimento e da saúde do sistema.")}
+<div class="numeros">
+  ${cartaoNumero("/painel/leads", n.leads, "leads em aberto")}
+  ${cartaoNumero("/painel/agenda", n.consultas, "consultas marcadas")}
+  ${cartaoNumero("/painel/conversas?filtro=pausadas", n.pausados, "conversas com a assistente pausada")}
+  ${cartaoNumero("/painel/conversas", n.contatos, "contatos no total")}
+</div>
+<div class="cartao"><div style="display:flex;justify-content:space-between;align-items:center;gap:10px"><h2 style="margin:0">Situação do sistema</h2>
+${problemas ? `<span class="selo erro">${problemas} ${problemas === 1 ? "item precisa" : "itens precisam"} de atenção</span>` : '<span class="selo ok">Tudo funcionando</span>'}</div>
+<div style="margin-top:6px">${linhas}</div></div>`,
     });
   });
 
-  // ---------------- Conversas e Leads ----------------
-  async function listaContatos(req: Req, rep: Rep, modo: "conversas" | "leads") {
-    const q = consulta(req);
-    const filtro = q.filtro ?? (modo === "leads" ? "abertos" : "todas");
-    const onde: string[] = [];
-    if (modo === "leads") {
-      if (filtro === "abertos") onde.push("c.status IN ('novo','qualificado')");
-      else if (STATUS_CONTATO.includes(filtro)) onde.push(`c.status = '${filtro}'`); // valor validado contra a lista fixa
-    } else if (filtro === "pausadas") onde.push("c.bot_pausado");
-    else if (filtro === "urgentes") onde.push("c.urgente");
-
-    const r = await d.pool.query(`
+  // ---------------- Conversas ----------------
+  const NOME_AUTOR: Record<string, string> = { cliente: "Cliente", bot: "Assistente", humano: "Advogado", sistema: "Sistema" };
+  const CONSULTA_CONTATOS = (onde: string) => `
       SELECT c.*, e.nome AS escritorio, e.fuso_offset,
              u.texto AS ultimo_texto, u.autor AS ultimo_autor, u.criado_em AS ultimo_em
       FROM contatos c JOIN escritorios e ON e.id = c.escritorio_id
       LEFT JOIN LATERAL (SELECT texto, autor, criado_em FROM mensagens m WHERE m.contato_id = c.id ORDER BY criado_em DESC, id DESC LIMIT 1) u ON TRUE
-      ${onde.length ? "WHERE " + onde.join(" AND ") : ""}
-      ORDER BY u.criado_em DESC NULLS LAST LIMIT 300`);
+      ${onde ? "WHERE " + onde : ""}
+      ORDER BY u.criado_em DESC NULLS LAST, c.id DESC LIMIT 400`;
 
-    const opcoes: Array<[string, string]> =
-      modo === "leads"
-        ? [["abertos", "Em aberto"], ...STATUS_CONTATO.map((s) => [s, nomeStatus(s)] as [string, string]), ["todos", "Todos"]]
-        : [["todas", "Todas"], ["pausadas", "Assistente pausada"], ["urgentes", "Urgentes"]];
-    const filtros = opcoes.map(([v, n]) => `<a href="/painel/${modo}?filtro=${v}" class="${filtro === v ? "ativo" : ""}">${h(n)}</a>`).join("");
-    const autor: Record<string, string> = { cliente: "Cliente", bot: "Assistente", humano: "Advogado", sistema: "Sistema" };
+  const selosExtras = (c: any) =>
+    `${c.urgente ? ' <span class="selo erro">Urgente</span>' : ""}${c.bot_pausado ? ' <span class="selo alerta">Pausada</span>' : ""}${c.opt_out ? ' <span class="selo">Não quer mensagens</span>' : ""}`;
 
-    const linhas = r.rows.length
-      ? r.rows
-          .map(
-            (c) => `<tr>
-  <td><a href="/painel/conversas/${c.id}"><strong>${h(c.nome ?? "Sem nome")}</strong></a><div class="suave">+${h(c.wa_id)}</div></td>
-  <td>${seloStatus(c.status)}${c.urgente ? ' <span class="selo erro">Urgente</span>' : ""}${c.bot_pausado ? ' <span class="selo alerta">Pausada</span>' : ""}${c.opt_out ? ' <span class="selo">Não quer mensagens</span>' : ""}</td>
-  <td>${modo === "leads" ? `${h(c.area_direito ?? "-")}<div class="suave">${h(c.resumo_caso ?? "")}</div>` : `<span class="suave">${h(autor[c.ultimo_autor] ?? "")}:</span> ${h((c.ultimo_texto ?? "").slice(0, 90))}`}</td>
-  <td class="suave">${dataHora(c.ultimo_em, offsetDe(c))}<div>${h(c.escritorio)}</div></td></tr>`,
-          )
-          .join("")
-      : `<tr><td colspan="4" class="suave">Nada por aqui ainda.</td></tr>`;
+  app.get("/painel/conversas", async (req, rep) => {
+    const q = consulta(req);
+    const filtro = q.filtro ?? "todas";
+    const onde = filtro === "pausadas" ? "c.bot_pausado" : filtro === "urgentes" ? "c.urgente" : "";
+    const r = await d.pool.query(CONSULTA_CONTATOS(onde));
+    const opcoes: Array<[string, string]> = [["todas", "Todas"], ["pausadas", "Assistente pausada"], ["urgentes", "Urgentes"]];
+    const filtros = opcoes.map(([v, n]) => `<a href="/painel/conversas?filtro=${v}" class="${filtro === v ? "ativo" : ""}">${h(n)}</a>`).join("");
+
+    const linhas = r.rows
+      .map(
+        (c) => `<tr>
+  <td><a href="/painel/conversas/${c.id}" class="pessoa">${avatar(c.nome, c.id)}<div><strong style="color:var(--texto)">${h(c.nome ?? "Sem nome")}</strong><div class="suave">+${h(c.wa_id)}</div></div></a></td>
+  <td>${seloStatus(c.status)}${selosExtras(c)}</td>
+  <td style="max-width:420px"><span class="suave">${h(NOME_AUTOR[c.ultimo_autor] ?? "")}${c.ultimo_autor ? ":" : ""}</span> ${h((c.ultimo_texto ?? "").length > 110 ? (c.ultimo_texto as string).slice(0, 107).trimEnd() + "…" : (c.ultimo_texto ?? ""))}</td>
+  <td class="suave" style="white-space:nowrap" title="${dataHora(c.ultimo_em, offsetDe(c))}">${relativo(c.ultimo_em, new Date(), offsetDe(c))}<div>${h(c.escritorio)}</div></td></tr>`,
+      )
+      .join("");
 
     rep.type("text/html");
     return pagina({
-      titulo: modo === "leads" ? "Leads" : "Conversas",
-      ativo: modo,
+      titulo: "Conversas",
+      ativo: "conversas",
       aviso: avisoDe(req),
-      corpo: `<h1>${modo === "leads" ? "Leads" : "Conversas"}</h1><div class="filtros">${filtros}</div>
-<table><thead><tr><th>Contato</th><th>Situação</th><th>${modo === "leads" ? "Área e resumo" : "Última mensagem"}</th><th>Quando</th></tr></thead><tbody>${linhas}</tbody></table>`,
+      corpo: `${topo("Conversas", "Tudo o que chegou pelo WhatsApp, da mais recente para a mais antiga.")}<div class="filtros">${filtros}</div>
+${r.rows.length
+  ? `<table><thead><tr><th>Contato</th><th>Situação</th><th>Última mensagem</th><th>Quando</th></tr></thead><tbody>${linhas}</tbody></table>`
+  : `<div class="cartao">${vazio("Nenhuma conversa por aqui ainda.")}</div>`}`,
     });
-  }
-  app.get("/painel/conversas", (req, rep) => listaContatos(req, rep, "conversas"));
-  app.get("/painel/leads", (req, rep) => listaContatos(req, rep, "leads"));
+  });
+
+  // ---------------- Leads (quadro por situação) ----------------
+  app.get("/painel/leads", async (req, rep) => {
+    const r = await d.pool.query(CONSULTA_CONTATOS(""));
+    const colunas: Array<[string, string]> = [
+      ["novo", "Primeiro contato"],
+      ["qualificado", "Caso entendido, sem consulta"],
+      ["agendado", "Consulta marcada"],
+      ["cliente", "Contratou o escritório"],
+      ["perdido", "Desistiu ou não respondeu"],
+    ];
+    const MAX = 40;
+    const html = colunas
+      .map(([st, dica]) => {
+        const todos = r.rows.filter((c) => c.status === st);
+        const fichas = todos
+          .slice(0, MAX)
+          .map(
+            (c) => `<a class="ficha" href="/painel/conversas/${c.id}">
+  <div class="pessoa">${avatar(c.nome, c.id)}<div><strong>${h(c.nome ?? "Sem nome")}</strong><div class="suave">+${h(c.wa_id)}</div></div></div>
+  ${c.area_direito ? `<span class="area">${h(c.area_direito)}</span>` : ""}
+  ${c.resumo_caso ? `<p>${h(c.resumo_caso)}</p>` : ""}
+  <div class="rodape-ficha"><span>${selosExtras(c).trim()}</span><span class="suave" title="${dataHora(c.ultimo_em, offsetDe(c))}">${relativo(c.ultimo_em, new Date(), offsetDe(c))}</span></div>
+</a>`,
+          )
+          .join("");
+        return `<section class="coluna"><header><strong>${h(nomeStatus(st))}</strong><span class="qtd">${todos.length}</span></header>
+<div class="faixa" style="background:${corStatus(st)}"></div>
+${fichas || vazio(dica, "leads")}${todos.length > MAX ? `<div class="suave" style="text-align:center">+ ${todos.length - MAX} mais antigos</div>` : ""}</section>`;
+      })
+      .join("");
+
+    rep.type("text/html");
+    return pagina({
+      titulo: "Leads",
+      ativo: "leads",
+      aviso: avisoDe(req),
+      corpo: `${topo("Leads", "A assistente move cada contato de coluna conforme a conversa avança. Para mudar à mão, abra o contato e altere a situação na ficha.")}
+<div class="quadro">${html}</div>`,
+    });
+  });
 
   app.get("/painel/conversas/:id", async (req, rep) => {
     const id = idParam(req);
@@ -262,9 +301,10 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
       titulo: c.nome ?? "Conversa",
       ativo: "conversas",
       aviso: avisoDe(req),
-      corpo: `<p><a href="/painel/conversas">← Conversas</a></p>
-<h1>${h(c.nome ?? "Sem nome")} <span class="suave">+${h(c.wa_id)} · ${h(c.escritorio)}</span></h1>
-<div class="grade">
+      corpo: `<p style="margin:0 0 14px"><a href="/painel/conversas" style="display:inline-flex;align-items:center;gap:4px">${icone("seta", 16)}Conversas</a></p>
+<div class="topo"><div class="pessoa">${avatar(c.nome, c.id, 48)}<div><h1 style="margin:0">${h(c.nome ?? "Sem nome")}</h1>
+<p style="margin:2px 0 0" class="suave">+${h(c.wa_id)} · ${h(c.escritorio)} · ${seloStatus(c.status)}${selosExtras(c)}</p></div></div></div>
+<div class="grade larga">
   <div><div class="conversa" id="conversa">${bolhas}</div>
     <p class="suave">Para responder, use o WhatsApp do escritório no celular. Assim que o advogado escreve, a assistente para de responder nesta conversa.</p></div>
   <div>
@@ -279,12 +319,12 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
         <label>Situação</label><select name="status">${opcoesStatus}</select>
         <label>Área do direito</label><input name="area_direito" value="${h(c.area_direito ?? "")}">
         <label>Resumo</label><textarea name="resumo_caso">${h(c.resumo_caso ?? "")}</textarea>
-        <label><input type="checkbox" name="urgente" ${c.urgente ? "checked" : ""}>Urgente</label>
+        <label class="caixa"><input type="checkbox" name="urgente" ${c.urgente ? "checked" : ""}>Marcar como urgente</label>
         <p class="suave">${c.opt_out ? "Pediu para não receber mensagens de acompanhamento." : ""}</p>
         <div class="acoes"><button>Salvar ficha</button></div>
       </form></div>
     <div class="cartao"><h2 style="margin-top:0">Consultas</h2>${ags.length
-      ? ags.map((a) => `<p>${dataHora(a.inicio, off)} · ${h(a.modalidade)} · <span class="selo ${a.status === "agendado" ? "ok" : ""}">${h(a.status)}</span></p>`).join("")
+      ? ags.map((a) => `<p style="display:flex;justify-content:space-between;gap:8px;margin:8px 0">${dataHora(a.inicio, off)} · ${a.modalidade === "online" ? "Online" : "Presencial"} ${seloConsulta(a.status)}</p>`).join("")
       : `<p class="suave">Nenhuma.</p>`}</div>
   </div>
 </div>
@@ -316,37 +356,74 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
   // ---------------- Agenda ----------------
   app.get("/painel/agenda", async (req, rep) => {
     const ags = (await d.pool.query(`
-      SELECT a.*, c.nome, c.wa_id, c.id AS contato_id, e.nome AS escritorio, e.fuso_offset
+      SELECT a.*, c.nome, c.wa_id, c.id AS contato_id, c.area_direito, e.nome AS escritorio, e.fuso_offset, e.endereco
       FROM agendamentos a JOIN contatos c ON c.id = a.contato_id JOIN escritorios e ON e.id = a.escritorio_id
-      WHERE a.inicio > now() - interval '7 days' ORDER BY a.inicio LIMIT 300`)).rows;
+      WHERE a.inicio > now() - interval '7 days' AND a.status <> 'cancelado' ORDER BY a.inicio LIMIT 300`)).rows;
     const fus = (await d.pool.query(`
       SELECT f.*, c.nome, c.wa_id, e.fuso_offset FROM followups f JOIN contatos c ON c.id = f.contato_id JOIN escritorios e ON e.id = f.escritorio_id
       WHERE f.status = 'pendente' ORDER BY f.executar_em LIMIT 100`)).rows;
-    const tipos: Record<string, string> = { lembrete_consulta: "Lembrete de consulta", pos_consulta: "Pós-consulta", lead_sem_resposta: "Retorno de lead" };
-    const passada = (a: any) => new Date(a.fim) < new Date();
+    const tipos: Record<string, string> = { lembrete_consulta: "Lembrete da consulta", pos_consulta: "Mensagem pós-consulta", lead_sem_resposta: "Retorno ao lead" };
+    const agora = new Date();
+    const hojeChave = chaveDia(agora);
+    const terminou = (a: any) => new Date(a.fim) < agora;
 
-    const linhasAg = ags.length
-      ? ags.map((a) => `<tr><td>${dataHora(a.inicio, offsetDe(a))}</td>
-  <td><a href="/painel/conversas/${a.contato_id}">${h(a.nome ?? "Sem nome")}</a><div class="suave">+${h(a.wa_id)} · ${h(a.escritorio)}</div></td>
-  <td>${h(a.modalidade)}</td><td><span class="selo ${a.status === "agendado" ? "ok" : a.status === "faltou" ? "erro" : ""}">${h(a.status)}</span></td>
-  <td>${a.status === "agendado" && passada(a)
-    ? `<form method="post" action="/painel/agenda/${a.id}/status" style="display:flex;gap:6px"><button name="status" value="realizado" class="secundario">Compareceu</button><button name="status" value="faltou" class="secundario">Faltou</button></form>`
-    : ""}</td></tr>`).join("")
-      : `<tr><td colspan="5" class="suave">Nenhuma consulta nos últimos 7 dias nem marcada.</td></tr>`;
-    const linhasFu = fus.length
-      ? fus.map((f) => `<tr><td>${dataHora(f.executar_em, offsetDe(f))}</td><td>${h(tipos[f.tipo] ?? f.tipo)}</td><td><a href="/painel/conversas/${f.contato_id}">${h(f.nome ?? "+" + f.wa_id)}</a></td></tr>`).join("")
-      : `<tr><td colspan="3" class="suave">Nenhuma mensagem programada.</td></tr>`;
+    const cartao = (a: any, comData = false) => {
+      const off = offsetDe(a);
+      const classe = a.status === "faltou" ? "faltou" : a.status === "realizado" ? "realizado" : terminou(a) ? "passada" : "";
+      const minutos = Math.round((new Date(a.fim).getTime() - new Date(a.inicio).getTime()) / 60_000);
+      const acoes =
+        a.status === "agendado" && terminou(a)
+          ? `<form method="post" action="/painel/agenda/${a.id}/status" style="display:flex;gap:6px"><button name="status" value="realizado" class="secundario pequeno">Compareceu</button><button name="status" value="faltou" class="secundario pequeno">Faltou</button></form>`
+          : seloConsulta(a.status);
+      return `<div class="consulta ${classe}">
+  <div class="hora">${hora(a.inicio, off)}<small>${comData ? h(rotuloDia(chaveDia(a.inicio, off), agora)) : `${minutos} min`}</small></div>
+  <div class="corpo"><a href="/painel/conversas/${a.contato_id}" class="pessoa" style="color:var(--texto)">${avatar(a.nome, a.contato_id)}<div><strong>${h(a.nome ?? "Sem nome")}</strong>${a.area_direito ? ` <span class="suave">· ${h(a.area_direito)}</span>` : ""}</div></a>
+    <div class="detalhes"><span>${a.modalidade === "online" ? `${icone("video", 15)}Online` : `${icone("local", 15)}Presencial`}</span><span>+${h(a.wa_id)}</span><span>${h(a.escritorio)}</span></div></div>
+  <div>${acoes}</div></div>`;
+    };
+
+    const grupos = new Map<string, any[]>();
+    for (const a of ags) {
+      const k = chaveDia(a.inicio, offsetDe(a));
+      if (!grupos.has(k)) grupos.set(k, []);
+      grupos.get(k)!.push(a);
+    }
+    const pendentes = ags.filter((a) => a.status === "agendado" && terminou(a) && chaveDia(a.inicio, offsetDe(a)) < hojeChave);
+    const futuras = [...grupos].filter(([k]) => k >= hojeChave);
+    const passadas = [...grupos].filter(([k]) => k < hojeChave).reverse();
+    const blocoDia = ([k, lista]: [string, any[]], filtrar?: (a: any) => boolean) => {
+      const itens = filtrar ? lista.filter(filtrar) : lista;
+      if (!itens.length) return "";
+      const rotulo = rotuloDia(k, agora);
+      return `<div class="dia-agenda"><h3>${rotulo === "Hoje" ? '<span class="hoje">Hoje</span>' : h(rotulo)}<span style="font-weight:500;text-transform:none;letter-spacing:0">· ${itens.length} ${itens.length === 1 ? "consulta" : "consultas"}</span></h3>${itens.map((a) => cartao(a)).join("")}</div>`;
+    };
+
+    const colunaPrincipal = `
+${pendentes.length ? `<div class="dia-agenda"><h3 style="color:var(--alerta)">Registrar comparecimento · ${pendentes.length}</h3>${pendentes.map((a) => cartao(a, true)).join("")}</div>` : ""}
+${futuras.length ? futuras.map((g) => blocoDia(g)).join("") : `<div class="cartao">${vazio("Nenhuma consulta marcada daqui para frente.", "agenda")}</div>`}
+${passadas.some(([, l]) => l.some((a) => a.status !== "agendado")) ? `<h2 style="margin-top:28px">Últimos 7 dias</h2>${passadas.map((g) => blocoDia(g, (a) => a.status !== "agendado")).join("")}` : ""}`;
+
+    const lembretes = fus.length
+      ? fus
+          .map(
+            (f) => `<div class="item"><div class="quando">${h(rotuloDia(chaveDia(f.executar_em, offsetDe(f)), agora))}<br><b style="color:var(--texto)">${hora(f.executar_em, offsetDe(f))}</b></div>
+  <div><strong style="font-size:14px">${h(tipos[f.tipo] ?? f.tipo)}</strong><div class="suave"><a href="/painel/conversas/${f.contato_id}">${h(f.nome ?? "+" + f.wa_id)}</a></div></div></div>`,
+          )
+          .join("")
+      : vazio("Nenhuma mensagem programada.", "envio");
 
     rep.type("text/html");
     return pagina({
       titulo: "Agenda",
       ativo: "agenda",
       aviso: avisoDe(req),
-      corpo: `<h1>Agenda</h1>
-<table><thead><tr><th>Quando</th><th>Cliente</th><th>Modalidade</th><th>Situação</th><th></th></tr></thead><tbody>${linhasAg}</tbody></table>
-<h2>Mensagens programadas</h2>
-<p class="suave">Lembretes e retornos que a assistente vai enviar. Podem sair até ~30 minutos depois do horário, por causa do plano gratuito.</p>
-<table><thead><tr><th>Quando</th><th>Tipo</th><th>Para</th></tr></thead><tbody>${linhasFu}</tbody></table>`,
+      corpo: `${topo("Agenda", "Consultas marcadas pela assistente. Depois do horário, registre se o cliente compareceu.")}
+<div class="agenda"><div>${colunaPrincipal}</div>
+<div class="cartao lista-lembretes">
+  <h2 style="display:flex;align-items:center;gap:8px">${icone("envio", 17)}Mensagens programadas</h2>
+  <p class="suave" style="margin-top:-6px">Lembretes e retornos que a assistente vai enviar. Podem sair até ~30 minutos depois do horário, por causa do plano gratuito.</p>
+  ${lembretes}
+</div></div>`,
     });
   });
 
@@ -362,62 +439,71 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
   // ---------------- Escritórios ----------------
   app.get("/painel/escritorios", async (req, rep) => {
     const es: Escritorio[] = (await d.pool.query("SELECT * FROM escritorios ORDER BY id")).rows;
-    const linhas = es.length
-      ? es.map((e) => `<tr><td><a href="/painel/escritorios/${e.id}"><strong>${h(e.nome)}</strong></a><div class="suave">${h(e.advogado_nome)}</div></td>
+    const linhas = es
+      .map(
+        (e) => `<tr><td><a href="/painel/escritorios/${e.id}" class="pessoa">${avatar(e.nome, e.id)}<div><strong style="color:var(--texto)">${h(e.nome)}</strong><div class="suave">${h(e.advogado_nome)}</div></div></a></td>
   <td>${h(e.areas_atuacao)}</td><td>${e.ativo ? '<span class="selo ok">Ativo</span>' : '<span class="selo">Desativado</span>'}
-  ${e.uazapi_url && e.uazapi_token ? "" : '<span class="selo erro">Sem WhatsApp</span>'}</td></tr>`).join("")
-      : `<tr><td colspan="3" class="suave">Nenhum escritório cadastrado.</td></tr>`;
+  ${e.uazapi_url && e.uazapi_token ? "" : '<span class="selo erro">Sem WhatsApp</span>'}</td></tr>`,
+      )
+      .join("");
     rep.type("text/html");
     return pagina({
       titulo: "Escritórios",
       ativo: "escritorios",
       aviso: avisoDe(req),
-      corpo: `<h1>Escritórios</h1><p><a class="botao" href="/painel/escritorios/novo">+ Novo escritório</a></p>
-<table><thead><tr><th>Escritório</th><th>Áreas</th><th>Situação</th></tr></thead><tbody>${linhas}</tbody></table>`,
+      corpo: `${topo("Escritórios", "Cada escritório tem seu número de WhatsApp, seus horários e suas regras.", `<a class="botao" href="/painel/escritorios/novo">${icone("mais", 16)}Novo escritório</a>`)}
+${es.length
+  ? `<table><thead><tr><th>Escritório</th><th>Áreas</th><th>Situação</th></tr></thead><tbody>${linhas}</tbody></table>`
+  : `<div class="cartao">${vazio("Nenhum escritório cadastrado.", "escritorios")}</div>`}`,
     });
   });
 
   function formularioEscritorio(e: Partial<Escritorio> | null, acao: string) {
     const v = (x: unknown) => h(x ?? "");
     const horarios = e?.horarios ?? { "1": [["09:00", "18:00"]], "2": [["09:00", "18:00"]], "3": [["09:00", "18:00"]], "4": [["09:00", "18:00"]], "5": [["09:00", "18:00"]] };
-    const dias = DIAS_SEMANA.map(
-      (nome, i) => `<div><label>${nome}</label><input name="dia_${i}" value="${v(horariosParaTexto(horarios as any, i))}" placeholder="fechado"></div>`,
-    ).join("");
-    return `<form method="post" action="${acao}">
-<div class="cartao"><h2 style="margin-top:0">Escritório</h2><div class="grade">
+    // Segunda primeiro, domingo por último.
+    const digitados = (e as { _dias?: string[] } | null)?._dias;
+    const dias = [1, 2, 3, 4, 5, 6, 0]
+      .map((i) => `<label class="dia"><span>${DIAS_SEMANA[i]}</span><input name="dia_${i}" value="${v(digitados ? digitados[i] : horariosParaTexto(horarios as any, i))}" placeholder="fechado"></label>`)
+      .join("");
+    const secao = (n: number, titulo: string, texto: string, campos: string) =>
+      `<div class="secao"><div class="titulo"><span class="n">${n}</span><div><h2>${titulo}</h2><p>${texto}</p></div></div><div class="campos">${campos}</div></div>`;
+    return `<form method="post" action="${acao}"><div class="cartao" style="padding:8px 26px">
+${secao(1, "Escritório", "Como a assistente apresenta o escritório aos clientes.", `<div class="grade">
   <div><label>Nome do escritório *</label><input name="nome" required value="${v(e?.nome)}" placeholder="Souza Advocacia"></div>
-  <div><label>Nome do advogado (como a assistente vai chamar) *</label><input name="advogado_nome" required value="${v(e?.advogado_nome)}" placeholder="Dra. Ana Souza"></div>
-  <div><label>Áreas de atuação *</label><input name="areas_atuacao" required value="${v(e?.areas_atuacao)}" placeholder="direito trabalhista e previdenciário"></div>
-  <div><label>WhatsApp pessoal do advogado (recebe os alertas)</label><input name="advogado_whatsapp" value="${v(e?.advogado_whatsapp)}" placeholder="5511999999999"><div class="suave">Não use o mesmo número conectado na Uazapi.</div></div>
-  <div><label>Endereço (deixe em branco se não atende presencial)</label><input name="endereco" value="${v(e?.endereco)}"></div>
-  <div><label>&nbsp;</label><label style="font-weight:400"><input type="checkbox" name="atende_online" ${e?.atende_online !== false ? "checked" : ""}>Atende online (videochamada)</label></div>
-</div></div>
-<div class="cartao"><h2 style="margin-top:0">Agenda</h2>
-  <p class="suave">Horários em que a assistente pode marcar consultas. Formato <b>09:00-12:00, 14:00-18:00</b>. Deixe em branco nos dias fechados.</p>
-  <div class="grade">${dias}</div>
-  <div class="grade">
-    <div><label>Duração da consulta (minutos)</label><input name="duracao_consulta_min" type="number" value="${v(e?.duracao_consulta_min ?? 60)}"></div>
-    <div><label>Antecedência mínima para marcar (horas)</label><input name="antecedencia_min_horas" type="number" value="${v(e?.antecedencia_min_horas ?? 2)}"></div>
-    <div><label>Google Agenda (opcional: e-mail da agenda)</label><input name="google_calendar_id" value="${v(e?.google_calendar_id)}" placeholder="agenda-da-ana@gmail.com"></div>
-  </div>
+  <div><label>Nome do advogado *</label><input name="advogado_nome" required value="${v(e?.advogado_nome)}" placeholder="Dra. Ana Souza"><div class="ajuda">Do jeito que a assistente vai se referir a ele.</div></div>
 </div>
-<div class="cartao"><h2 style="margin-top:0">Assistente</h2>
-  <label>Instruções específicas deste escritório (opcional)</label>
-  <textarea name="instrucoes_extras" placeholder="Ex.: A primeira consulta é gratuita. Não atendemos aos sábados em dezembro.">${v(e?.instrucoes_extras)}</textarea>
-  <div class="grade"><div><label>Retomar assistente depois que o advogado parar de responder (horas)</label><input name="retomar_bot_horas" type="number" value="${v(e?.retomar_bot_horas ?? 12)}"></div>
-  <div><label>&nbsp;</label><label style="font-weight:400"><input type="checkbox" name="ativo" ${e?.ativo !== false ? "checked" : ""}>Escritório ativo (a assistente responde)</label></div></div>
+<label>Áreas de atuação *</label><input name="areas_atuacao" required value="${v(e?.areas_atuacao)}" placeholder="direito trabalhista e previdenciário">
+<label>WhatsApp pessoal do advogado</label><input name="advogado_whatsapp" value="${v(e?.advogado_whatsapp)}" placeholder="5511999999999">
+<div class="ajuda">Recebe os alertas de casos urgentes. Não use o mesmo número conectado na Uazapi.</div>`)}
+${secao(2, "Atendimento", "Onde e como as consultas acontecem.", `
+<label>Endereço</label><input name="endereco" value="${v(e?.endereco)}" placeholder="Av. Paulista, 1000, sala 12, São Paulo">
+<div class="ajuda">Deixe em branco se não atende presencialmente.</div>
+<label class="caixa"><input type="checkbox" name="atende_online" ${e?.atende_online !== false ? "checked" : ""}>Atende online (videochamada)</label>`)}
+${secao(3, "Horários", "Quando a assistente pode marcar consultas. Use <b>09:00-12:00, 14:00-18:00</b>; deixe em branco nos dias fechados.", `
+<div class="dias">${dias}</div>
+<div class="grade" style="margin-top:4px">
+  <div><label>Duração da consulta (minutos)</label><input name="duracao_consulta_min" type="number" min="15" value="${v(e?.duracao_consulta_min ?? 60)}"></div>
+  <div><label>Antecedência mínima (horas)</label><input name="antecedencia_min_horas" type="number" min="0" value="${v(e?.antecedencia_min_horas ?? 2)}"></div>
 </div>
-<div class="cartao"><h2 style="margin-top:0">WhatsApp (Uazapi)</h2><div class="grade">
-  <div><label>URL do servidor da Uazapi</label><input name="uazapi_url" value="${v(e?.uazapi_url)}" placeholder="https://seuservidor.uazapi.com"></div>
-  <div><label>Token da instância</label><input name="uazapi_token" type="password" autocomplete="off" placeholder="${e?.uazapi_token ? "já cadastrado (deixe em branco para manter)" : "cole o token da instância"}"></div>
-</div></div>
-<div class="acoes"><button>Salvar</button><a class="botao secundario" href="/painel/escritorios">Cancelar</a></div>
+<label>Google Agenda (opcional)</label><input name="google_calendar_id" value="${v(e?.google_calendar_id)}" placeholder="agenda-da-ana@gmail.com">
+<div class="ajuda">E-mail da agenda que deve receber as consultas.</div>`)}
+${secao(4, "Assistente", "Regras específicas deste escritório e quando ela volta a responder.", `
+<label>Instruções específicas (opcional)</label>
+<textarea name="instrucoes_extras" placeholder="Ex.: A primeira consulta é gratuita. Não atendemos aos sábados em dezembro.">${v(e?.instrucoes_extras)}</textarea>
+<label>Retomar a assistente depois que o advogado parar de responder (horas)</label><input name="retomar_bot_horas" type="number" min="1" value="${v(e?.retomar_bot_horas ?? 12)}" style="max-width:200px">
+<label class="caixa"><input type="checkbox" name="ativo" ${e?.ativo !== false ? "checked" : ""}>Escritório ativo (a assistente responde)</label>`)}
+${secao(5, "WhatsApp", "Dados da instância na Uazapi.", `
+<label>URL do servidor da Uazapi</label><input name="uazapi_url" value="${v(e?.uazapi_url)}" placeholder="https://seuservidor.uazapi.com">
+<label>Token da instância</label><input name="uazapi_token" type="password" autocomplete="off" placeholder="${e?.uazapi_token ? "já cadastrado (deixe em branco para manter)" : "cole o token da instância"}">`)}
+</div>
+<div class="barra-salvar"><button>Salvar</button><a class="botao secundario" href="/painel/escritorios">Cancelar</a></div>
 </form>`;
   }
 
   app.get("/painel/escritorios/novo", async (req, rep) => {
     rep.type("text/html");
-    return pagina({ titulo: "Novo escritório", ativo: "escritorios", aviso: avisoDe(req), corpo: `<h1>Novo escritório</h1>${formularioEscritorio(null, "/painel/escritorios/novo")}` });
+    return pagina({ titulo: "Novo escritório", ativo: "escritorios", aviso: avisoDe(req), corpo: `${topo("Novo escritório", "Preencha os dados; depois você conecta o WhatsApp.")}${formularioEscritorio(null, "/painel/escritorios/novo")}` });
   });
 
   app.post("/painel/escritorios/novo", async (req, rep) => {
@@ -426,7 +512,7 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
       dados = lerFormularioEscritorio(corpo(req));
     } catch (err) {
       rep.type("text/html");
-      return pagina({ titulo: "Novo escritório", ativo: "escritorios", aviso: { texto: (err as Error).message, erro: true }, corpo: `<h1>Novo escritório</h1>${formularioEscritorio(formParaEscritorio(corpo(req)), "/painel/escritorios/novo")}` });
+      return pagina({ titulo: "Novo escritório", ativo: "escritorios", aviso: { texto: (err as Error).message, erro: true }, corpo: `${topo("Novo escritório", "Preencha os dados; depois você conecta o WhatsApp.")}${formularioEscritorio(formParaEscritorio(corpo(req)), "/painel/escritorios/novo")}` });
     }
     const r = await d.pool.query(
       `INSERT INTO escritorios (nome, advogado_nome, advogado_whatsapp, areas_atuacao, endereco, atende_online, duracao_consulta_min,
@@ -448,12 +534,13 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
       titulo: e.nome,
       ativo: "escritorios",
       aviso: avisoDe(req),
-      corpo: `<p><a href="/painel/escritorios">← Escritórios</a></p><h1>${h(e.nome)}</h1>
-<div class="cartao"><h2 style="margin-top:0">Conectar WhatsApp</h2>
-<p class="suave">Faz a Uazapi enviar as mensagens deste número para o sistema. Use depois de conectar o número pelo QR code no painel da Uazapi, e sempre que trocar a URL ou o token.</p>
+      corpo: `<p style="margin:0 0 14px"><a href="/painel/escritorios" style="display:inline-flex;align-items:center;gap:4px">${icone("seta", 16)}Escritórios</a></p>
+${topo(e.nome, h(e.advogado_nome), e.ativo ? '<span class="selo ok">Ativo</span>' : '<span class="selo">Desativado</span>')}
+<div class="cartao" style="display:flex;justify-content:space-between;align-items:center;gap:18px;flex-wrap:wrap"><div style="max-width:640px"><h2 style="margin:0 0 4px">Conectar WhatsApp</h2>
+<p class="suave" style="margin:0">Faz a Uazapi enviar as mensagens deste número para o sistema. Use depois de conectar o número pelo QR code no painel da Uazapi, e sempre que trocar a URL ou o token.</p></div>
 ${podeConectar
-  ? `<form method="post" action="/painel/escritorios/${e.id}/conectar"><button>Conectar WhatsApp</button></form>`
-  : `<p><span class="selo erro">Preencha a URL e o token da Uazapi abaixo e salve primeiro.</span></p>`}</div>
+  ? `<form method="post" action="/painel/escritorios/${e.id}/conectar"><button>${icone("conversas", 16)}Conectar WhatsApp</button></form>`
+  : `<span class="selo erro">Preencha a URL e o token da Uazapi abaixo e salve primeiro.</span>`}</div>
 ${formularioEscritorio(e, `/painel/escritorios/${e.id}`)}`,
     });
   });
@@ -464,7 +551,16 @@ ${formularioEscritorio(e, `/painel/escritorios/${e.id}`)}`,
     try {
       dados = lerFormularioEscritorio(corpo(req));
     } catch (err) {
-      return redirecionar(rep, `/painel/escritorios/${id}`, (err as Error).message, true);
+      // Reexibe o formulário com o que foi digitado, para não perder as alterações.
+      const atual: Escritorio | undefined = (await d.pool.query("SELECT * FROM escritorios WHERE id = $1", [id])).rows[0];
+      if (!atual) return redirecionar(rep, "/painel/escritorios", "Escritório não encontrado.", true);
+      rep.type("text/html");
+      return pagina({
+        titulo: atual.nome,
+        ativo: "escritorios",
+        aviso: { texto: (err as Error).message, erro: true },
+        corpo: `${topo(atual.nome, "Corrija o campo indicado e salve de novo.")}${formularioEscritorio({ ...formParaEscritorio(corpo(req)), uazapi_token: atual.uazapi_token }, `/painel/escritorios/${id}`)}`,
+      });
     }
     await d.pool.query(
       `UPDATE escritorios SET nome=$2, advogado_nome=$3, advogado_whatsapp=$4, areas_atuacao=$5, endereco=$6, atende_online=$7,
@@ -496,17 +592,26 @@ ${formularioEscritorio(e, `/painel/escritorios/${e.id}`)}`,
   });
 }
 
+const ROTULO_CONSULTA: Record<string, [string, string]> = {
+  agendado: ["Agendada", "info"],
+  realizado: ["Compareceu", "ok"],
+  faltou: ["Faltou", "erro"],
+  cancelado: ["Cancelada", ""],
+};
+function seloConsulta(status: string) {
+  const [nome, classe] = ROTULO_CONSULTA[status] ?? [status, ""];
+  return `<span class="selo ${classe}">${h(nome)}</span>`;
+}
+
 /** Reconstrói os valores digitados para reexibir o formulário após um erro. */
-function formParaEscritorio(f: Record<string, string>): Partial<Escritorio> {
-  const horarios: Record<string, Array<[string, string]>> = {};
-  DIAS_SEMANA.forEach((_, i) => {
-    const t = (f[`dia_${i}`] ?? "").trim();
-    if (t) horarios[String(i)] = t.split(",").map((p) => p.trim().split("-") as [string, string]);
-  });
+function formParaEscritorio(f: Record<string, string>): Partial<Escritorio> & { _dias: string[] } {
+  // Os horários voltam exatamente como foram digitados, mesmo que estejam num formato inválido.
+  const _dias = DIAS_SEMANA.map((_, i) => f[`dia_${i}`] ?? "");
   return {
+    _dias,
     nome: f.nome, advogado_nome: f.advogado_nome, advogado_whatsapp: f.advogado_whatsapp, areas_atuacao: f.areas_atuacao,
     endereco: f.endereco, atende_online: f.atende_online === "on", duracao_consulta_min: Number(f.duracao_consulta_min) || 60,
-    antecedencia_min_horas: Number(f.antecedencia_min_horas) || 2, horarios, instrucoes_extras: f.instrucoes_extras,
+    antecedencia_min_horas: Number(f.antecedencia_min_horas) || 2, instrucoes_extras: f.instrucoes_extras,
     uazapi_url: f.uazapi_url, google_calendar_id: f.google_calendar_id, retomar_bot_horas: Number(f.retomar_bot_horas) || 12,
     ativo: f.ativo === "on",
   };

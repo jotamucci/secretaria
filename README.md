@@ -64,6 +64,8 @@ Não use isso com clientes pagantes: o plano grátis não tem garantia nem backu
 
 Abra `https://SEU-SERVIDOR/painel` e entre com o valor de `ADMIN_TOKEN`.
 
+O nome exibido no painel ("Secretária Jurídica") é provisório e fica numa única constante: `MARCA`, em `src/painel/html.ts`.
+
 - **Início:** checklist do que está funcionando (banco, Claude, agendador, WhatsApp de cada escritório).
 - **Escritórios:** cadastro e edição (horários, áreas, dados da Uazapi) e o botão **Conectar WhatsApp**.
 - **Conversas / Leads:** histórico de cada contato, ficha, pausar e retomar a assistente.
