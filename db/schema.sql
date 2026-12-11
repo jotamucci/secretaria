@@ -126,3 +126,13 @@ CREATE TABLE IF NOT EXISTS configuracoes (
   chave               TEXT PRIMARY KEY,
   valor               TEXT NOT NULL
 );
+
+-- Compromissos do Google Agenda que o advogado dispensou na Agenda do painel ("não é consulta").
+-- Só esconde da tela: o horário continua ocupado para a assistente (ela lê o Google direto).
+-- chave = id do evento, ou id da série quando o advogado oculta um evento recorrente inteiro.
+CREATE TABLE IF NOT EXISTS google_eventos_ocultos (
+  escritorio_id       INTEGER NOT NULL REFERENCES escritorios(id) ON DELETE CASCADE,
+  chave               TEXT NOT NULL,
+  criado_em           TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (escritorio_id, chave)
+);

@@ -457,15 +457,29 @@ ${fichas || vazio(dica, "leads")}${todos.length > MAX ? `<div class="suave" styl
     // Compromissos que estão só no Google Agenda (o advogado marcou direto lá). Só leitura:
     // a assistente já evita esses horários; aqui eles aparecem para a agenda ficar completa.
     const agora0 = new Date();
-    const escritoriosGoogle: Escritorio[] = d.eventosGoogle
+    // O advogado pode esconder todos os compromissos do Google da tela (preferência do painel).
+    const mostrarGoogle = !!d.eventosGoogle &&
+      (await d.pool.query("SELECT valor FROM configuracoes WHERE chave = 'agenda_google'")).rows[0]?.valor !== "ocultar";
+    const algumGoogle = !!d.eventosGoogle &&
+      (await d.pool.query("SELECT 1 FROM escritorios WHERE google_calendar_id IS NOT NULL AND google_calendar_id <> '' LIMIT 1")).rowCount! > 0;
+    const escritoriosGoogle: Escritorio[] = mostrarGoogle
       ? (await d.pool.query("SELECT * FROM escritorios WHERE google_calendar_id IS NOT NULL AND google_calendar_id <> '' ORDER BY id")).rows
       : [];
     const falhasGoogle: string[] = [];
+    // Dispensados um a um ("não é consulta") ou pela série inteira, por escritório.
+    const ocultos = new Set(
+      (await d.pool.query("SELECT escritorio_id, chave FROM google_eventos_ocultos")).rows.map((o) => `${o.escritorio_id}:${o.chave}`),
+    );
+    let nOcultos = 0;
     for (const e of escritoriosGoogle) {
       try {
         const evs = (await d.eventosGoogle!(e, agora0, new Date(agora0.getTime() + 30 * 86_400_000))) ?? [];
         const doSistema = ags.filter((a) => a.escritorio_id === e.id);
         for (const ev of evs) {
+          if (ocultos.has(`${e.id}:${ev.id}`) || (ev.serie && ocultos.has(`${e.id}:${ev.serie}`))) {
+            nOcultos++;
+            continue;
+          }
           const jaNoSistema = doSistema.some(
             (a) => (a.google_event_id && a.google_event_id === ev.id) || new Date(a.inicio).getTime() === ev.inicio.getTime(),
           );
@@ -493,7 +507,11 @@ ${fichas || vazio(dica, "leads")}${todos.length > MAX ? `<div class="suave" styl
   <div class="hora">${hora(ev.inicio, off)}<small>${minutos} min</small></div>
   <div class="corpo"><strong>${h(ev.titulo)}</strong>
     <div class="detalhes"><span>${icone("agenda", 15)}Só no Google Agenda${ev.livre ? " · marcado como Disponível (não bloqueia a assistente)" : ""}</span><span>${h(ev.escritorio)}</span></div></div>
-  <div><a class="botao secundario pequeno" href="/painel/agenda/nova?${h(q.toString())}">Registrar como consulta</a></div></div>`;
+  <div style="display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end">
+    <a class="botao secundario pequeno" href="/painel/agenda/nova?${h(q.toString())}">Registrar como consulta</a>
+    <form method="post" action="/painel/agenda/google/ocultar"><input type="hidden" name="escritorio_id" value="${ev.escritorio_id}"><input type="hidden" name="chave" value="${h(ev.id)}"><button class="secundario pequeno" title="Some da tela. O horário continua ocupado para a assistente.">Não é consulta</button></form>
+    ${ev.serie ? `<form method="post" action="/painel/agenda/google/ocultar"><input type="hidden" name="escritorio_id" value="${ev.escritorio_id}"><input type="hidden" name="chave" value="${h(ev.serie)}"><button class="secundario pequeno" title="Esconde todas as repetições deste compromisso.">Ocultar todas as repetições</button></form>` : ""}
+  </div></div>`;
     };
 
     const cartao = (a: any, comData = false) => {
@@ -556,6 +574,15 @@ ${passadas.some(([, l]) => l.some((a) => a.status !== "agendado")) ? `<h2 style=
       ativo: "agenda",
       aviso: avisoDe(req),
       corpo: `${topo("Agenda", "Consultas marcadas pela assistente ou pelo painel, e compromissos do Google Agenda. Depois do horário, registre se o cliente compareceu.", `<a class="botao" href="/painel/agenda/nova">${icone("mais", 16)}Nova consulta</a>`)}
+${algumGoogle
+  ? `<div class="suave" style="display:flex;flex-wrap:wrap;gap:6px 14px;align-items:center;margin:-6px 0 16px">${mostrarGoogle
+      ? `<span>Mostrando compromissos do Google Agenda.${nOcultos ? ` ${nOcultos} ${nOcultos === 1 ? "dispensado" : "dispensados"} não aparecem.` : ""}</span>
+         <form method="post" action="/painel/agenda/google/exibir"><button name="valor" value="ocultar" class="secundario pequeno">Ocultar todos os compromissos do Google</button></form>
+         ${nOcultos ? `<form method="post" action="/painel/agenda/google/restaurar"><button class="secundario pequeno">Mostrar os dispensados de novo</button></form>` : ""}`
+      : `<span>Compromissos do Google Agenda ocultos.</span>
+         <form method="post" action="/painel/agenda/google/exibir"><button name="valor" value="mostrar" class="secundario pequeno">Mostrar compromissos do Google</button></form>`}
+     <span>Ocultar só limpa a tela: a assistente continua sem marcar consultas nesses horários.</span></div>`
+  : ""}
 ${falhasGoogle.length ? `<div class="cartao"><span class="selo alerta">Google Agenda</span> Não consegui ler os compromissos do Google (${falhasGoogle.join("; ")}). A lista abaixo mostra só as consultas do sistema.</div>` : ""}
 <div class="agenda"><div>${colunaPrincipal}</div>
 <div class="cartao lista-lembretes">
@@ -654,6 +681,32 @@ ${temGoogle ? `<label class="caixa"><input type="checkbox" name="ja_no_google" $
     } catch (err) {
       return erro((err as Error).message);
     }
+  });
+
+  // Compromissos do Google na Agenda: dispensar da tela. Não muda o Google nem a disponibilidade.
+  app.post("/painel/agenda/google/ocultar", async (req, rep) => {
+    const f = corpo(req);
+    const escritorioId = Number(f.escritorio_id);
+    const chave = (f.chave ?? "").trim();
+    if (!Number.isInteger(escritorioId) || !chave || chave.length > 1024) return redirecionar(rep, "/painel/agenda", "Compromisso inválido.", true);
+    await d.pool.query(
+      `INSERT INTO google_eventos_ocultos (escritorio_id, chave) SELECT id, $2 FROM escritorios WHERE id = $1
+       ON CONFLICT DO NOTHING`,
+      [escritorioId, chave],
+    );
+    return redirecionar(rep, "/painel/agenda", "Compromisso dispensado da Agenda. O horário continua bloqueado para a assistente.");
+  });
+  app.post("/painel/agenda/google/restaurar", async (_req, rep) => {
+    await d.pool.query("DELETE FROM google_eventos_ocultos");
+    return redirecionar(rep, "/painel/agenda", "Os compromissos dispensados voltaram a aparecer.");
+  });
+  app.post("/painel/agenda/google/exibir", async (req, rep) => {
+    const ocultar = corpo(req).valor === "ocultar";
+    await d.pool.query(
+      "INSERT INTO configuracoes (chave, valor) VALUES ('agenda_google', $1) ON CONFLICT (chave) DO UPDATE SET valor = EXCLUDED.valor",
+      [ocultar ? "ocultar" : "mostrar"],
+    );
+    return redirecionar(rep, "/painel/agenda", ocultar ? "Compromissos do Google ocultos da Agenda." : "Compromissos do Google voltaram a aparecer.");
   });
 
   app.post("/painel/agenda/:id/cancelar", async (req, rep) => {
