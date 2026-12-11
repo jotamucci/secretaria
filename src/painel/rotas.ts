@@ -13,6 +13,7 @@ import {
   avatar, chaveDia, corStatus, dataHora, h, hora, icone, nomeStatus, pagina, paginaLogin, relativo, rotuloDia,
   seloStatus, STATUS_CONTATO, topo, vazio,
 } from "./html.js";
+import { graficoFunil, graficoHoras, graficoSemanas, inicioDaSemana, resumir } from "./relatorios.js";
 import { cookieSaida, criarCookie, LimiteTentativas, senhaConfere, sessaoValida } from "./sessao.js";
 
 export interface DepsPainel {
@@ -480,6 +481,89 @@ ${passadas.some(([, l]) => l.some((a) => a.status !== "agendado")) ? `<h2 style=
     if (status === "faltou")
       await d.pool.query("UPDATE followups SET status = 'cancelado' WHERE agendamento_id = $1 AND status = 'pendente'", [idParam(req)]);
     return redirecionar(rep, "/painel/agenda", status === "faltou" ? "Marcado como falta (a mensagem pós-consulta foi cancelada)." : "Marcado como realizado.");
+  });
+
+  // ---------------- Relatórios ----------------
+  app.get("/painel/relatorios", async (req, rep) => {
+    const q = consulta(req);
+    const nSemanas = [4, 12, 26].includes(Number(q.semanas)) ? Number(q.semanas) : 12;
+    const escritorios: Escritorio[] = (await d.pool.query("SELECT id, nome, fuso_offset FROM escritorios ORDER BY id")).rows;
+    const escId = escritorios.some((e) => e.id === Number(q.escritorio)) ? Number(q.escritorio) : null;
+    const off = escritorios.find((e) => e.id === escId)?.fuso_offset ?? escritorios[0]?.fuso_offset ?? "-03:00";
+
+    // Semanas de segunda a domingo; a última é a semana atual (ainda em andamento).
+    const agora = new Date();
+    const atual = inicioDaSemana(agora, off);
+    const semanas = Array.from({ length: nSemanas }, (_, i) => new Date(atual.getTime() - (nSemanas - 1 - i) * 7 * 86_400_000));
+    const inicio = semanas[0];
+    const inicioAnterior = new Date(inicio.getTime() - nSemanas * 7 * 86_400_000);
+    // $1 = início do período, $2 = fim (só no período anterior), $3 = escritório (opcional)
+    const filtroEsc = escId ? "AND c.escritorio_id = $3" : "";
+    const fim = new Date(agora.getTime() + 86_400_000);
+    const params = (de: Date, ate: Date) => (escId ? [de, ate, escId] : [de, ate]);
+
+    const contatos = (await d.pool.query(
+      `SELECT c.criado_em, c.status, e.fuso_offset, e.horarios,
+              EXISTS (SELECT 1 FROM agendamentos a WHERE a.contato_id = c.id) AS marcou,
+              EXISTS (SELECT 1 FROM agendamentos a WHERE a.contato_id = c.id AND a.status = 'realizado') AS compareceu,
+              (c.status IN ('qualificado','agendado','cliente') OR c.area_direito IS NOT NULL OR c.resumo_caso IS NOT NULL
+                OR EXISTS (SELECT 1 FROM agendamentos a WHERE a.contato_id = c.id)) AS entendido,
+              COALESCE((SELECT min(m.criado_em) FROM mensagens m WHERE m.contato_id = c.id AND m.autor = 'cliente'), c.criado_em) AS primeira
+       FROM contatos c JOIN escritorios e ON e.id = c.escritorio_id
+       WHERE c.criado_em >= $1 AND c.criado_em < $2 ${filtroEsc}`,
+      params(inicio, fim),
+    )).rows;
+    const consultasMarcadas = (await d.pool.query(
+      `SELECT a.criado_em FROM agendamentos a JOIN contatos c ON c.id = a.contato_id
+       WHERE a.criado_em >= $1 AND a.criado_em < $2 ${filtroEsc}`,
+      params(inicio, fim),
+    )).rows;
+    const anterior = (await d.pool.query(
+      `SELECT (SELECT count(*) FROM contatos c WHERE c.criado_em >= $1 AND c.criado_em < $2 ${filtroEsc})::int AS contatos,
+              (SELECT count(*) FROM agendamentos a JOIN contatos c ON c.id = a.contato_id
+                WHERE a.criado_em >= $1 AND a.criado_em < $2 ${filtroEsc})::int AS consultas`,
+      params(inicioAnterior, inicio),
+    )).rows[0] as { contatos: number; consultas: number };
+
+    const r = resumir(contatos, consultasMarcadas, semanas, off);
+    const pct = (a: number, b: number) => (b ? Math.round((a / b) * 100) : 0);
+    const variacao = (atualN: number, antes: number) => {
+      if (!antes) return atualN ? "<small>sem dados do período anterior</small>" : "<small>&nbsp;</small>";
+      const v = Math.round(((atualN - antes) / antes) * 100);
+      return `<small class="${v > 0 ? "sobe" : v < 0 ? "desce" : ""}">${v > 0 ? "▲" : v < 0 ? "▼" : "="} ${Math.abs(v)}% vs. as ${nSemanas} semanas anteriores</small>`;
+    };
+    const indicador = (rotulo: string, valor: string, extra: string) =>
+      `<div class="indicador"><span>${rotulo}</span><b>${valor}</b>${extra}</div>`;
+
+    const filtros = `<form class="barra-filtros" method="get" action="/painel/relatorios">
+  <select name="semanas" onchange="this.form.submit()">${[4, 12, 26].map((n) => `<option value="${n}" ${n === nSemanas ? "selected" : ""}>Últimas ${n} semanas</option>`).join("")}</select>
+  ${escritorios.length > 1 ? `<select name="escritorio" onchange="this.form.submit()"><option value="">Todos os escritórios</option>${escritorios.map((e) => `<option value="${e.id}" ${e.id === escId ? "selected" : ""}>${h(e.nome)}</option>`).join("")}</select>` : ""}
+  <noscript><button class="secundario pequeno">Aplicar</button></noscript></form>`;
+
+    const corpoPagina = !r.total && !r.consultas
+      ? `<div class="cartao">${vazio("Ainda não há contatos neste período. Os gráficos aparecem assim que a assistente começar a atender.", "relatorios")}</div>`
+      : `<div class="indicadores">
+  ${indicador("Contatos novos", String(r.total), variacao(r.total, anterior.contatos))}
+  ${indicador("Consultas marcadas pela assistente", String(r.consultas), variacao(r.consultas, anterior.consultas))}
+  ${indicador("Contatos que marcaram consulta", `${pct(r.funil[2].n, r.total)}%`, `<small>${r.funil[2].n} de ${r.total} contatos</small>`)}
+  ${indicador("Chegaram fora do expediente", `${pct(r.fora, r.total)}%`, `<small>${r.fora} contatos escreveram com o escritório fechado</small>`)}
+</div>
+<div class="cartao"><h2>Contatos novos e consultas marcadas, por semana</h2>${graficoSemanas(r.porSemana, off)}
+<p class="suave" style="margin:8px 0 0">A última semana ainda está em andamento.</p></div>
+<div class="duas-colunas">
+  <div class="cartao"><h2>Do primeiro contato ao cliente</h2>${graficoFunil(r.funil)}
+  <p class="suave" style="margin:8px 0 0">Contatos que chegaram no período. "Compareceram" depende de marcar a presença na Agenda; "Viraram clientes", de mover o contato para Cliente na ficha.</p></div>
+  <div class="cartao"><h2>Quando os contatos chegam</h2>${graficoHoras(r.porHora)}
+  <p class="suave" style="margin:8px 0 0">Hora da primeira mensagem de cada contato, comparada aos horários cadastrados do escritório.</p></div>
+</div>`;
+
+    rep.type("text/html");
+    return pagina({
+      titulo: "Relatórios",
+      ativo: "relatorios",
+      aviso: avisoDe(req),
+      corpo: `${topo("Relatórios", "O que a assistente fez pelo escritório no período escolhido.")}${filtros}${corpoPagina}`,
+    });
   });
 
   // ---------------- Escritórios ----------------

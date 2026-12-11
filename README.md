@@ -76,6 +76,8 @@ Se o Google falhar ao criar um evento, a consulta fica marcada no sistema e o ad
 
 Abra `https://SEU-SERVIDOR/painel` e entre com o valor de `ADMIN_TOKEN`.
 
+A tela **Relatórios** mostra contatos novos e consultas marcadas por semana, o funil do primeiro contato até virar cliente e a que horas os contatos chegam (dentro ou fora do expediente).
+
 O nome exibido no painel ("Data Vênia") fica numa única constante: `MARCA`, em `src/painel/html.ts`.
 
 - **Início:** checklist do que está funcionando (banco, Claude, agendador, WhatsApp de cada escritório).

@@ -1,5 +1,7 @@
 // Peças de HTML do painel. Renderizado no servidor, sem build de front-end.
 
+import { CSS_RELATORIOS } from "./relatorios.js";
+
 /** Nome do produto exibido no painel. Para trocar a marca, mude só aqui. */
 export const MARCA = { nome: "Data Vênia", sigla: "DV" };
 
@@ -20,6 +22,7 @@ const ICONES: Record<string, string> = {
   leads: '<path d="M16 19v-1a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v1"/><circle cx="9" cy="7" r="3.5"/><path d="M22 19v-1a4 4 0 0 0-3-3.9M16 3.1a4 4 0 0 1 0 7.8"/>',
   agenda: '<rect x="3" y="4.5" width="18" height="16.5" rx="2"/><path d="M3 9.5h18M8 2.5v4M16 2.5v4"/>',
   escritorios: '<path d="M3 21h18M5 21V8l7-5 7 5v13M9 21v-6h6v6"/>',
+  relatorios: '<path d="M4 20V10M10 20V4M16 20v-7M22 20H2"/>',
   sair: '<path d="M15 4h4a1 1 0 0 1 1 1v14a1 1 0 0 1-1 1h-4M10 17l5-5-5-5M15 12H3"/>',
   relogio: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
   local: '<path d="M12 21s-7-6.2-7-11.5a7 7 0 0 1 14 0C19 14.8 12 21 12 21z"/><circle cx="12" cy="9.5" r="2.5"/>',
@@ -167,6 +170,7 @@ const ITENS_MENU: Array<[string, string]> = [
   ["conversas", "Conversas"],
   ["leads", "Leads"],
   ["agenda", "Agenda"],
+  ["relatorios", "Relatórios"],
   ["escritorios", "Escritórios"],
 ];
 
@@ -176,7 +180,7 @@ function marcaHtml() {
 
 function documento(titulo: string, corpo: string) {
   return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${h(titulo)} · ${h(MARCA.nome)}</title><style>${CSS}</style></head><body>${corpo}</body></html>`;
+<title>${h(titulo)} · ${h(MARCA.nome)}</title><style>${CSS}${CSS_RELATORIOS}</style></head><body>${corpo}</body></html>`;
 }
 
 export function pagina(params: { titulo: string; ativo?: string; corpo: string; aviso?: { texto: string; erro?: boolean } | null }) {
