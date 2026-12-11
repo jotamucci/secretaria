@@ -101,7 +101,7 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
       await d.pool.query("SELECT 1");
       itens.push({ ok: true, titulo: "Banco de dados", detalhe: "Conectado." });
     } catch (e) {
-      itens.push({ ok: false, titulo: "Banco de dados", detalhe: `Sem conexão: ${(e as Error).message}` });
+      itens.push({ ok: false, titulo: "Banco de dados", detalhe: `Sem conexão: ${h((e as Error).message)}` });
     }
 
     const chave = process.env.ANTHROPIC_API_KEY ?? "";
@@ -112,13 +112,17 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
         await d.anthropic.models.retrieve(MODELO);
         itens.push({ ok: true, titulo: "Claude (Anthropic)", detalhe: `Chave válida. Modelo: ${MODELO}.` });
       } catch (e) {
-        itens.push({ ok: false, titulo: "Claude (Anthropic)", detalhe: `A chave não funcionou: ${(e as Error).message.slice(0, 200)}` });
+        const msg = (e as Error).message;
+        const dica = /workspace/i.test(msg)
+          ? " <b>Como resolver:</b> cadastre no Render a variável ANTHROPIC_WORKSPACE_ID com o ID do workspace (Console da Anthropic → Settings → Workspaces), ou crie uma chave nova escolhendo um workspace."
+          : "";
+        itens.push({ ok: false, titulo: "Claude (Anthropic)", detalhe: `A chave não funcionou: ${h(msg.slice(0, 300))}${dica}` });
       }
     }
 
     itens.push(
       d.urlPublica
-        ? { ok: true, titulo: "Endereço público", detalhe: d.urlPublica }
+        ? { ok: true, titulo: "Endereço público", detalhe: h(d.urlPublica) }
         : { ok: false, titulo: "Endereço público", detalhe: "Defina PUBLIC_URL no Render." },
     );
 
@@ -163,9 +167,9 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
     }
 
     const icone = (ok: boolean | null) => (ok === true ? "✅" : ok === false ? "❌" : "⚠️");
-    // Itens de escritório já vêm com HTML montado (links); os demais são texto simples.
+    // Todo "detalhe" já é HTML: as partes dinâmicas são escapadas com h() ao montar cada item.
     const linhas = itens
-      .map((i) => `<div class="check"><span class="icone">${icone(i.ok)}</span><div><strong>${i.titulo}</strong><div class="suave">${i.detalhe.includes("<a ") || i.detalhe.includes("<b>") ? i.detalhe : h(i.detalhe)}</div></div></div>`)
+      .map((i) => `<div class="check"><span class="icone">${icone(i.ok)}</span><div><strong>${i.titulo}</strong><div class="suave">${i.detalhe}</div></div></div>`)
       .join("");
 
     const n = (await d.pool

@@ -18,7 +18,9 @@ function exigir(nome: string): string {
 
 const pool = criarPool(exigir("DATABASE_URL"));
 const banco = new Banco(pool);
-const anthropic = new Anthropic(); // lê ANTHROPIC_API_KEY
+// Lê ANTHROPIC_API_KEY. Chaves que não pertencem a um workspace exigem o ID do workspace no cabeçalho.
+const workspaceId = process.env.ANTHROPIC_WORKSPACE_ID?.trim();
+const anthropic = new Anthropic(workspaceId ? { defaultHeaders: { "anthropic-workspace-id": workspaceId } } : {});
 const adminToken = exigir("ADMIN_TOKEN");
 const credGoogle = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
 // Endereço público deste servidor. No Render, RENDER_EXTERNAL_URL já vem preenchida.
