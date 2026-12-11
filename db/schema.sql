@@ -136,3 +136,5 @@ CREATE TABLE IF NOT EXISTS google_eventos_ocultos (
   criado_em           TIMESTAMPTZ NOT NULL DEFAULT now(),
   PRIMARY KEY (escritorio_id, chave)
 );
+-- A preferência "ocultar todos os compromissos do Google" saiu do painel.
+DELETE FROM configuracoes WHERE chave = 'agenda_google';

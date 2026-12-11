@@ -91,7 +91,6 @@ d("consulta manual (com banco)", () => {
 
   beforeEach(async () => {
     await pool.query("TRUNCATE google_eventos_ocultos, followups, agendamentos, mensagens, contatos, escritorios RESTART IDENTITY CASCADE");
-    await pool.query("DELETE FROM configuracoes WHERE chave = 'agenda_google'");
     const r = await pool.query(
       `INSERT INTO escritorios (nome, advogado_nome, areas_atuacao, endereco, horarios, google_calendar_id)
        VALUES ('Souza Advocacia', 'Dra. Ana', 'trabalhista', 'Rua A, 1', '{}', 'ana@example.com') RETURNING *`,
@@ -239,41 +238,32 @@ d("consulta manual (com banco)", () => {
         ev("aud", "15:00", "Audiência TRT"),
       ];
 
-      it("um evento, a série inteira, e desfazer", async () => {
+      it("um evento, a série inteira, e desfazer logo depois", async () => {
         const { post, get } = await painel(eventos);
         let html = (await get("/painel/agenda")).body;
         expect(html.match(/Ocultar todas as repetições/g)).toHaveLength(2); // só nos eventos recorrentes
+        expect(html).not.toContain("Ocultar todos os compromissos do Google"); // sem barra de controles
+        expect(html).not.toContain("Mostrar os dispensados");
 
         const r = await post("/painel/agenda/google/ocultar", { escritorio_id: String(e.id), chave: "dentista" });
-        expect(decodeURIComponent(r.headers.location as string)).toMatch(/continua bloqueado/);
+        const destino = r.headers.location as string;
+        html = (await get(destino)).body;
+        expect(html).not.toContain("Dentista");
+        expect(html).toContain("Desfazer");
+        expect((await get("/painel/agenda")).body).not.toContain("Desfazer"); // só aparece logo após dispensar
+
+        await post("/painel/agenda/google/desfazer", { escritorio_id: String(e.id), chave: "dentista" });
+        expect((await get("/painel/agenda")).body).toContain("Dentista");
+
         await post("/painel/agenda/google/ocultar", { escritorio_id: String(e.id), chave: "academia" });
         html = (await get("/painel/agenda")).body;
-        expect(html).not.toContain("Dentista");
         expect(html).not.toContain("Academia");
-        expect(html).toContain("Audiência TRT");
-        expect(html).toContain("3 dispensados não aparecem");
-
-        await post("/painel/agenda/google/restaurar", {});
-        html = (await get("/painel/agenda")).body;
-        expect(html).toContain("Dentista");
-        expect(html).toContain("Academia");
-      });
-
-      it("ocultar todos e mostrar de novo", async () => {
-        const { post, get } = await painel(eventos);
-        await post("/painel/agenda/google/exibir", { valor: "ocultar" });
-        let html = (await get("/painel/agenda")).body;
-        expect(html).not.toContain("Audiência TRT");
-        expect(html).toContain("Mostrar compromissos do Google");
-        await post("/painel/agenda/google/exibir", { valor: "mostrar" });
-        html = (await get("/painel/agenda")).body;
         expect(html).toContain("Audiência TRT");
       });
 
       it("dispensado continua bloqueando o horário", async () => {
         const { post } = await painel(eventos);
         await post("/painel/agenda/google/ocultar", { escritorio_id: String(e.id), chave: "dentista" });
-        await post("/painel/agenda/google/exibir", { valor: "ocultar" });
         // A assistente e o painel conferem a disponibilidade no Google, não na tela.
         const dentista = eventos[0];
         google.eventos.set("dentista", { inicio: dentista.inicio, fim: dentista.fim, titulo: "Dentista" });
