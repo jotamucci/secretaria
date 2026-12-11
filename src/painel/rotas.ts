@@ -6,7 +6,9 @@ import { randomBytes } from "node:crypto";
 import { MODELO } from "../agente.js";
 import type { Banco, Pool } from "../db.js";
 import { offsetEmMinutos } from "../horarios.js";
-import type { Escritorio } from "../tipos.js";
+import { AgendaBanco, type EventoExterno } from "../calendario.js";
+import { lerFormularioConsulta, lerFormularioContato, marcarConsultaManual, salvarContatoManual } from "../consulta-manual.js";
+import type { Agenda, Escritorio } from "../tipos.js";
 import type { Uazapi } from "../uazapi.js";
 import { DIAS_SEMANA, horariosParaTexto, lerFormularioEscritorio } from "./formulario.js";
 import {
@@ -32,6 +34,10 @@ export interface DepsPainel {
   google?: { email: string | null; erro: string | null; testar: (calendarId: string) => Promise<void> };
   /** Notificações push do painel instalado no celular (null sem PUBLIC_URL https). */
   push?: Push | null;
+  /** Agenda de cada escritório (Google + banco). Sem ela, o painel usa só as consultas do banco. */
+  agendaPara?: (e: Escritorio) => Agenda;
+  /** Compromissos do Google Agenda do escritório, para mostrar na Agenda (null se o escritório não usa Google). */
+  eventosGoogle?: (e: Escritorio, de: Date, ate: Date) => Promise<EventoExterno[]> | null;
 }
 
 type Req = FastifyRequest;
@@ -319,7 +325,7 @@ ${cartaoNotificacoes({
       titulo: "Conversas",
       ativo: "conversas",
       aviso: avisoDe(req),
-      corpo: `${topo("Conversas", "Tudo o que chegou pelo WhatsApp, da mais recente para a mais antiga.")}<div class="filtros">${filtros}</div>
+      corpo: `${topo("Conversas", "Tudo o que chegou pelo WhatsApp, da mais recente para a mais antiga.", `<a class="botao" href="/painel/agenda/nova">${icone("mais", 16)}Novo cliente</a>`)}<div class="filtros">${filtros}</div>
 ${r.rows.length
   ? `<table><thead><tr><th>Contato</th><th>Situação</th><th>Última mensagem</th><th>Quando</th></tr></thead><tbody>${linhas}</tbody></table>`
   : `<div class="cartao">${vazio("Nenhuma conversa por aqui ainda.")}</div>`}`,
@@ -409,7 +415,7 @@ ${fichas || vazio(dica, "leads")}${todos.length > MAX ? `<div class="suave" styl
         <p class="suave">${c.opt_out ? "Pediu para não receber mensagens de acompanhamento." : ""}</p>
         <div class="acoes"><button>Salvar ficha</button></div>
       </form></div>
-    <div class="cartao"><h2 style="margin-top:0">Consultas</h2>${ags.length
+    <div class="cartao"><h2 style="margin-top:0;display:flex;justify-content:space-between;align-items:center;gap:8px">Consultas <a class="botao secundario pequeno" href="/painel/agenda/nova?contato=${c.id}&escritorio=${c.escritorio_id}">Marcar consulta</a></h2>${ags.length
       ? ags.map((a) => `<p style="display:flex;justify-content:space-between;gap:8px;margin:8px 0">${dataHora(a.inicio, off)} · ${a.modalidade === "online" ? "Online" : "Presencial"} ${seloConsulta(a.status)}</p>`).join("")
       : `<p class="suave">Nenhuma.</p>`}</div>
   </div>
@@ -448,18 +454,58 @@ ${fichas || vazio(dica, "leads")}${todos.length > MAX ? `<div class="suave" styl
     const fus = (await d.pool.query(`
       SELECT f.*, c.nome, c.wa_id, e.fuso_offset FROM followups f JOIN contatos c ON c.id = f.contato_id JOIN escritorios e ON e.id = f.escritorio_id
       WHERE f.status = 'pendente' ORDER BY f.executar_em LIMIT 100`)).rows;
+    // Compromissos que estão só no Google Agenda (o advogado marcou direto lá). Só leitura:
+    // a assistente já evita esses horários; aqui eles aparecem para a agenda ficar completa.
+    const agora0 = new Date();
+    const escritoriosGoogle: Escritorio[] = d.eventosGoogle
+      ? (await d.pool.query("SELECT * FROM escritorios WHERE google_calendar_id IS NOT NULL AND google_calendar_id <> '' ORDER BY id")).rows
+      : [];
+    const falhasGoogle: string[] = [];
+    for (const e of escritoriosGoogle) {
+      try {
+        const evs = (await d.eventosGoogle!(e, agora0, new Date(agora0.getTime() + 30 * 86_400_000))) ?? [];
+        const doSistema = ags.filter((a) => a.escritorio_id === e.id);
+        for (const ev of evs) {
+          const jaNoSistema = doSistema.some(
+            (a) => (a.google_event_id && a.google_event_id === ev.id) || new Date(a.inicio).getTime() === ev.inicio.getTime(),
+          );
+          if (!jaNoSistema)
+            ags.push({ google: true, ...ev, escritorio_id: e.id, escritorio: e.nome, fuso_offset: e.fuso_offset, status: "google" });
+        }
+      } catch (err) {
+        falhasGoogle.push(`${h(e.nome)}: ${h((err as Error).message.slice(0, 150))}`);
+      }
+    }
+    ags.sort((a, b) => new Date(a.inicio).getTime() - new Date(b.inicio).getTime());
+
     const tipos: Record<string, string> = { lembrete_consulta: "Lembrete da consulta", pos_consulta: "Mensagem pós-consulta", lead_sem_resposta: "Retorno ao lead", lembrete_advogado: "Lembrete ao advogado" };
     const agora = new Date();
     const hojeChave = chaveDia(agora);
     const terminou = (a: any) => new Date(a.fim) < agora;
 
+    const cartaoGoogle = (ev: any) => {
+      const off = offsetDe(ev);
+      const minutos = Math.round((new Date(ev.fim).getTime() - new Date(ev.inicio).getTime()) / 60_000);
+      const q = new URLSearchParams({
+        escritorio: String(ev.escritorio_id), data: chaveDia(ev.inicio, off), hora: hora(ev.inicio, off), duracao: String(minutos), google: "1",
+      });
+      return `<div class="consulta passada">
+  <div class="hora">${hora(ev.inicio, off)}<small>${minutos} min</small></div>
+  <div class="corpo"><strong>${h(ev.titulo)}</strong>
+    <div class="detalhes"><span>${icone("agenda", 15)}Só no Google Agenda${ev.livre ? " · marcado como Disponível (não bloqueia a assistente)" : ""}</span><span>${h(ev.escritorio)}</span></div></div>
+  <div><a class="botao secundario pequeno" href="/painel/agenda/nova?${h(q.toString())}">Registrar como consulta</a></div></div>`;
+    };
+
     const cartao = (a: any, comData = false) => {
+      if (a.google) return cartaoGoogle(a);
       const off = offsetDe(a);
       const classe = a.status === "faltou" ? "faltou" : a.status === "realizado" ? "realizado" : terminou(a) ? "passada" : "";
       const minutos = Math.round((new Date(a.fim).getTime() - new Date(a.inicio).getTime()) / 60_000);
       const acoes =
         a.status === "agendado" && terminou(a)
           ? `<form method="post" action="/painel/agenda/${a.id}/status" style="display:flex;gap:6px"><button name="status" value="realizado" class="secundario pequeno">Compareceu</button><button name="status" value="faltou" class="secundario pequeno">Faltou</button></form>`
+          : a.status === "agendado"
+          ? `<form method="post" action="/painel/agenda/${a.id}/cancelar" onsubmit="return confirm('Cancelar esta consulta? Ela também sai do Google Agenda e os lembretes programados são cancelados.')"><button class="secundario pequeno">Cancelar</button></form>`
           : seloConsulta(a.status);
       return `<div class="consulta ${classe}">
   <div class="hora">${hora(a.inicio, off)}<small>${comData ? h(rotuloDia(chaveDia(a.inicio, off), agora)) : `${minutos} min`}</small></div>
@@ -474,14 +520,20 @@ ${fichas || vazio(dica, "leads")}${todos.length > MAX ? `<div class="suave" styl
       if (!grupos.has(k)) grupos.set(k, []);
       grupos.get(k)!.push(a);
     }
-    const pendentes = ags.filter((a) => a.status === "agendado" && terminou(a) && chaveDia(a.inicio, offsetDe(a)) < hojeChave);
+    const pendentes = ags.filter((a) => !a.google && a.status === "agendado" && terminou(a) && chaveDia(a.inicio, offsetDe(a)) < hojeChave);
     const futuras = [...grupos].filter(([k]) => k >= hojeChave);
     const passadas = [...grupos].filter(([k]) => k < hojeChave).reverse();
     const blocoDia = ([k, lista]: [string, any[]], filtrar?: (a: any) => boolean) => {
       const itens = filtrar ? lista.filter(filtrar) : lista;
       if (!itens.length) return "";
       const rotulo = rotuloDia(k, agora);
-      return `<div class="dia-agenda"><h3>${rotulo === "Hoje" ? '<span class="hoje">Hoje</span>' : h(rotulo)}<span style="font-weight:500;text-transform:none;letter-spacing:0">· ${itens.length} ${itens.length === 1 ? "consulta" : "consultas"}</span></h3>${itens.map((a) => cartao(a)).join("")}</div>`;
+      const nConsultas = itens.filter((a) => !a.google).length;
+      const nGoogle = itens.length - nConsultas;
+      const contagem = [
+        nConsultas ? `${nConsultas} ${nConsultas === 1 ? "consulta" : "consultas"}` : "",
+        nGoogle ? `${nGoogle} só no Google` : "",
+      ].filter(Boolean).join(" · ");
+      return `<div class="dia-agenda"><h3>${rotulo === "Hoje" ? '<span class="hoje">Hoje</span>' : h(rotulo)}<span style="font-weight:500;text-transform:none;letter-spacing:0">· ${contagem}</span></h3>${itens.map((a) => cartao(a)).join("")}</div>`;
     };
 
     const colunaPrincipal = `
@@ -503,7 +555,8 @@ ${passadas.some(([, l]) => l.some((a) => a.status !== "agendado")) ? `<h2 style=
       titulo: "Agenda",
       ativo: "agenda",
       aviso: avisoDe(req),
-      corpo: `${topo("Agenda", "Consultas marcadas pela assistente. Depois do horário, registre se o cliente compareceu.")}
+      corpo: `${topo("Agenda", "Consultas marcadas pela assistente ou pelo painel, e compromissos do Google Agenda. Depois do horário, registre se o cliente compareceu.", `<a class="botao" href="/painel/agenda/nova">${icone("mais", 16)}Nova consulta</a>`)}
+${falhasGoogle.length ? `<div class="cartao"><span class="selo alerta">Google Agenda</span> Não consegui ler os compromissos do Google (${falhasGoogle.join("; ")}). A lista abaixo mostra só as consultas do sistema.</div>` : ""}
 <div class="agenda"><div>${colunaPrincipal}</div>
 <div class="cartao lista-lembretes">
   <h2 style="display:flex;align-items:center;gap:8px">${icone("envio", 17)}Mensagens programadas</h2>
@@ -511,6 +564,118 @@ ${passadas.some(([, l]) => l.some((a) => a.status !== "agendado")) ? `<h2 style=
   ${lembretes}
 </div></div>`,
     });
+  });
+
+  // ---------------- Cliente e consulta manuais ----------------
+  const agendaDe = (e: Escritorio): Agenda => d.agendaPara?.(e) ?? new AgendaBanco(d.pool, e.id);
+
+  async function formularioConsulta(v: Record<string, string>, aviso: { texto: string; erro?: boolean } | null) {
+    const escritorios: Escritorio[] = (await d.pool.query("SELECT * FROM escritorios ORDER BY id")).rows;
+    if (!escritorios.length) return pagina({ titulo: "Nova consulta", ativo: "agenda", aviso: { texto: "Cadastre um escritório primeiro.", erro: true }, corpo: topo("Nova consulta") });
+    const contatos = (await d.pool.query(
+      "SELECT c.id, c.nome, c.wa_id, c.escritorio_id, e.nome AS escritorio FROM contatos c JOIN escritorios e ON e.id = c.escritorio_id ORDER BY lower(coalesce(c.nome, '~')), c.id LIMIT 1000",
+    )).rows;
+    const val = (k: string) => h(v[k] ?? "");
+    const varios = escritorios.length > 1;
+    const escSel = Number(v.escritorio_id ?? v.escritorio) || escritorios[0].id;
+    const escAtual = escritorios.find((e) => e.id === escSel) ?? escritorios[0];
+    const contatoSel = v.contato_id ?? v.contato ?? "novo";
+    const opcoesContato = [`<option value="novo">+ Cliente novo</option>`]
+      .concat(contatos.map((c) => `<option value="${c.id}" ${String(c.id) === contatoSel ? "selected" : ""}>${h(c.nome ?? "Sem nome")} · +${h(c.wa_id)}${varios ? ` · ${h(c.escritorio)}` : ""}</option>`))
+      .join("");
+    const marcado = (k: string, padrao: boolean) => ((v._enviado ? v[k] === "on" : padrao) ? "checked" : "");
+    const temGoogle = escritorios.some((e) => e.google_calendar_id);
+    return pagina({
+      titulo: "Nova consulta",
+      ativo: "agenda",
+      aviso,
+      corpo: `<p style="margin:0 0 14px"><a href="/painel/agenda" style="display:inline-flex;align-items:center;gap:4px">${icone("seta", 16)}Agenda</a></p>
+${topo("Nova consulta", "Para clientes que chegaram por telefone, indicação ou pessoalmente. A consulta entra no Google Agenda e gera os mesmos lembretes das marcadas pela assistente.")}
+<form method="post" action="/painel/agenda/nova"><input type="hidden" name="_enviado" value="1"><div class="cartao" style="padding:8px 26px">
+<div class="secao"><div class="titulo"><span class="n">1</span><div><h2>Cliente</h2><p>Escolha um contato que já existe ou cadastre um novo.</p></div></div><div class="campos">
+${varios
+  ? `<label>Escritório</label><select name="escritorio_id">${escritorios.map((e) => `<option value="${e.id}" ${e.id === escAtual.id ? "selected" : ""}>${h(e.nome)}</option>`).join("")}</select>`
+  : `<input type="hidden" name="escritorio_id" value="${escAtual.id}">`}
+<label>Cliente</label><select name="contato_id" id="contato_id">${opcoesContato}</select>
+<div id="cliente-novo">
+  <div class="grade">
+    <div><label>Nome *</label><input name="nome" value="${val("nome")}" placeholder="Maria Silva"></div>
+    <div><label>WhatsApp *</label><input name="telefone" value="${val("telefone")}" placeholder="(11) 98888-7777" inputmode="tel"><div class="ajuda">Se ela já falou com a assistente, o contato é reaproveitado.</div></div>
+  </div>
+</div>
+<div class="grade">
+  <div><label>Área do direito</label><input name="area_direito" value="${val("area_direito")}" placeholder="trabalhista"></div>
+  <div><label>Resumo do caso</label><input name="resumo_caso" value="${val("resumo_caso")}" placeholder="Uma frase, sem dados sensíveis"></div>
+</div>
+<div class="acoes" style="margin-top:14px"><button name="acao" value="contato" class="secundario" formnovalidate>Salvar só o cliente (sem consulta)</button></div>
+</div></div>
+<div class="secao"><div class="titulo"><span class="n">2</span><div><h2>Consulta</h2><p>Horário no fuso do escritório. Não precisa estar dentro do expediente.</p></div></div><div class="campos">
+<div class="grade">
+  <div><label>Data *</label><input type="date" name="data" value="${val("data")}"></div>
+  <div><label>Hora *</label><input type="time" name="hora" value="${val("hora")}"></div>
+</div>
+<div class="grade">
+  <div><label>Duração (minutos)</label><input type="number" name="duracao" min="5" max="600" value="${h(v.duracao ?? escAtual.duracao_consulta_min)}"></div>
+  <div><label>Modalidade</label><select name="modalidade"><option value="presencial" ${v.modalidade !== "online" ? "selected" : ""}>Presencial</option><option value="online" ${v.modalidade === "online" ? "selected" : ""}>Online</option></select></div>
+</div>
+${temGoogle ? `<label class="caixa"><input type="checkbox" name="ja_no_google" ${marcado("ja_no_google", v.google === "1")}>Este compromisso já está no meu Google Agenda (não criar outro evento lá)</label>` : ""}
+<label class="caixa"><input type="checkbox" name="avisar_cliente" ${marcado("avisar_cliente", true)}>Enviar ao cliente, pelo WhatsApp, o lembrete da consulta e a mensagem depois dela</label>
+<div class="ajuda">O lembrete para você (advogado) sai de qualquer forma, conforme a antecedência do escritório.</div>
+</div></div>
+</div>
+<div class="barra-salvar"><button name="acao" value="consulta">Marcar consulta</button><a class="botao secundario" href="/painel/agenda">Cancelar</a></div>
+</form>
+<script>(function(){var s=document.getElementById('contato_id'),n=document.getElementById('cliente-novo');function f(){n.style.display=s.value==='novo'?'':'none'}s.addEventListener('change',f);f()})();</script>`,
+    });
+  }
+
+  app.get("/painel/agenda/nova", async (req, rep) => {
+    rep.type("text/html");
+    return formularioConsulta(consulta(req), avisoDe(req));
+  });
+
+  app.post("/painel/agenda/nova", async (req, rep) => {
+    const f = corpo(req);
+    const erro = async (msg: string) => {
+      rep.type("text/html");
+      return formularioConsulta(f, { texto: msg, erro: true });
+    };
+    try {
+      if (f.acao === "contato") {
+        const c = await salvarContatoManual(d.banco, lerFormularioContato(f));
+        return redirecionar(rep, `/painel/conversas/${c.id}`, "Cliente salvo.");
+      }
+      const e: Escritorio | undefined = (await d.pool.query("SELECT * FROM escritorios WHERE id = $1", [Number(f.escritorio_id)])).rows[0];
+      if (!e) return erro("Escolha o escritório.");
+      const dados = lerFormularioConsulta(f, e);
+      const r = await marcarConsultaManual({ banco: d.banco, agenda: agendaDe(e), agendaSistema: new AgendaBanco(d.pool, e.id) }, e, dados);
+      const aviso = r.avisos.length ? `${r.resumo} Atenção: ${r.avisos.join("; ")}.` : r.resumo;
+      return redirecionar(rep, "/painel/agenda", aviso, r.avisos.length > 0);
+    } catch (err) {
+      return erro((err as Error).message);
+    }
+  });
+
+  app.post("/painel/agenda/:id/cancelar", async (req, rep) => {
+    const ag = (await d.pool.query("SELECT contato_id, escritorio_id FROM agendamentos WHERE id = $1", [idParam(req)])).rows[0];
+    if (!ag) return redirecionar(rep, "/painel/agenda", "Consulta não encontrada.", true);
+    const r = await d.banco.cancelarAgendamento(ag.contato_id, idParam(req));
+    if (!r) return redirecionar(rep, "/painel/agenda", "Essa consulta já não estava marcada.", true);
+    // Sem outra consulta futura, o contato volta para "caso entendido, sem consulta".
+    await d.pool.query(
+      `UPDATE contatos SET status = 'qualificado' WHERE id = $1 AND status = 'agendado'
+         AND NOT EXISTS (SELECT 1 FROM agendamentos WHERE contato_id = $1 AND status = 'agendado' AND inicio > now())`,
+      [ag.contato_id],
+    );
+    if (r.googleEventId) {
+      const escritorio: Escritorio = (await d.pool.query("SELECT * FROM escritorios WHERE id = $1", [ag.escritorio_id])).rows[0];
+      try {
+        await agendaDe(escritorio).removerEvento(r.googleEventId);
+      } catch {
+        return redirecionar(rep, "/painel/agenda", "Consulta cancelada, mas não consegui apagá-la do Google Agenda. Apague lá manualmente.", true);
+      }
+    }
+    return redirecionar(rep, "/painel/agenda", "Consulta cancelada.");
   });
 
   app.post("/painel/agenda/:id/status", async (req, rep) => {

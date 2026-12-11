@@ -43,6 +43,44 @@ export class GoogleAgenda implements Agenda {
   async removerEvento(id: string) {
     await this.cal.events.delete({ calendarId: this.calendarId, eventId: id });
   }
+
+  /** Compromissos com horário (sem os de dia inteiro), para mostrar no painel. Só leitura. */
+  async eventos(de: Date, ate: Date): Promise<EventoExterno[]> {
+    const r = await this.cal.events.list({
+      calendarId: this.calendarId,
+      timeMin: de.toISOString(),
+      timeMax: ate.toISOString(),
+      singleEvents: true,
+      orderBy: "startTime",
+      maxResults: 250,
+    });
+    return paraEventosExternos(r.data.items ?? []);
+  }
+}
+
+/** Compromisso que está no Google Agenda (criado pelo advogado ou pelo sistema). */
+export interface EventoExterno {
+  id: string;
+  inicio: Date;
+  fim: Date;
+  titulo: string;
+  /** Marcado como "Disponível" no Google: não bloqueia a agenda da assistente. */
+  livre: boolean;
+}
+
+export function paraEventosExternos(
+  itens: Array<{ id?: string | null; status?: string | null; summary?: string | null; transparency?: string | null;
+    start?: { dateTime?: string | null } | null; end?: { dateTime?: string | null } | null }>,
+): EventoExterno[] {
+  return itens
+    .filter((i) => i.id && i.status !== "cancelled" && i.start?.dateTime && i.end?.dateTime)
+    .map((i) => ({
+      id: i.id!,
+      inicio: new Date(i.start!.dateTime!),
+      fim: new Date(i.end!.dateTime!),
+      titulo: i.summary?.trim() || "(sem título)",
+      livre: i.transparency === "transparent",
+    }));
 }
 
 /** Lê a chave JSON da conta de serviço. Devolve o e-mail dela (com quem o advogado compartilha a agenda) ou um erro legível. */

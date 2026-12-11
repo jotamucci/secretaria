@@ -94,3 +94,16 @@ export function dataLocal(yyyyMmDd: string, offset: string): Date {
   if (!m) throw new Error(`Data inválida: ${yyyyMmDd}`);
   return instanteLocal(Number(m[1]), Number(m[2]) - 1, Number(m[3]), "12:00", offsetEmMinutos(offset));
 }
+
+/** "2026-12-15" + "14:30" no fuso do escritório -> instante. Recusa data ou hora inválida. */
+export function instanteDeDataHora(yyyyMmDd: string, hhmm: string, offset: string): Date {
+  const d = /^(\d{4})-(\d{2})-(\d{2})$/.exec(yyyyMmDd ?? "");
+  const t = /^([01]\d|2[0-3]):([0-5]\d)$/.exec(hhmm ?? "");
+  if (!d) throw new Error("Data inválida.");
+  if (!t) throw new Error("Hora inválida.");
+  const [ano, mes, dia] = [Number(d[1]), Number(d[2]) - 1, Number(d[3])];
+  const r = instanteLocal(ano, mes, dia, hhmm, offsetEmMinutos(offset));
+  // Recusa 31/02 e afins (Date.UTC normalizaria para março).
+  if (local(r, offsetEmMinutos(offset)).dia !== dia) throw new Error("Data inválida.");
+  return r;
+}
