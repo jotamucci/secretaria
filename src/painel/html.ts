@@ -1,5 +1,6 @@
 // Peças de HTML do painel. Renderizado no servidor, sem build de front-end.
 
+import { headPwa } from "./pwa.js";
 import { CSS_RELATORIOS } from "./relatorios.js";
 
 /** Nome do produto exibido no painel. Para trocar a marca, mude só aqui. */
@@ -180,7 +181,7 @@ function marcaHtml() {
 
 function documento(titulo: string, corpo: string) {
   return `<!DOCTYPE html><html lang="pt-BR"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>${h(titulo)} · ${h(MARCA.nome)}</title><style>${CSS}${CSS_RELATORIOS}</style></head><body>${corpo}</body></html>`;
+<title>${h(titulo)} · ${h(MARCA.nome)}</title>${headPwa(MARCA.nome)}<style>${CSS}${CSS_RELATORIOS}</style></head><body>${corpo}</body></html>`;
 }
 
 export function pagina(params: { titulo: string; ativo?: string; corpo: string; aviso?: { texto: string; erro?: boolean } | null }) {

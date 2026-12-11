@@ -116,6 +116,7 @@ d("fluxo completo", () => {
     const tipos = (await pool.query("SELECT tipo, status FROM followups ORDER BY tipo")).rows;
     expect(tipos).toEqual([
       { tipo: "lead_sem_resposta", status: "cancelado" },
+      { tipo: "lembrete_advogado", status: "pendente" },
       { tipo: "lembrete_consulta", status: "pendente" },
       { tipo: "pos_consulta", status: "pendente" },
     ]);
@@ -177,6 +178,99 @@ d("fluxo completo", () => {
     const wa = new CanalFalso();
     await processarFollowups({ banco, canalPara: () => wa }, new Date(), 0);
     expect(wa.enviados).toHaveLength(0);
+  });
+
+  describe("lembrete ao advogado antes da consulta", () => {
+    const marcar = async (minutosAteInicio: number, wa = "5511555544444") => {
+      const c = await banco.obterOuCriarContato(escritorioId, wa);
+      await banco.atualizarLead(c.id, { nome: "Maria Silva", area_direito: "trabalhista", resumo_caso: "demitida sem receber verbas" });
+      const inicio = new Date(Date.now() + minutosAteInicio * 60_000);
+      const ag = await banco.criarAgendamento({ escritorioId, contatoId: c.id, inicio, fim: new Date(inicio.getTime() + 3_600_000), modalidade: "online", googleEventId: null });
+      return { c, ag, inicio };
+    };
+    const lembretes = async () =>
+      (await pool.query("SELECT executar_em, status, erro FROM followups WHERE tipo = 'lembrete_advogado' ORDER BY id")).rows;
+    const vencer = () => pool.query("UPDATE followups SET executar_em = now() - interval '1 second' WHERE tipo = 'lembrete_advogado' AND status = 'pendente'");
+    const soLembreteAdvogado = () => pool.query("UPDATE followups SET status = 'cancelado' WHERE tipo <> 'lembrete_advogado'");
+
+    it("é programado 15 min antes (padrão) e avisa o programador do servidor", async () => {
+      const avisados: Date[] = [];
+      const b = new Banco(pool, { aoProgramarLembreteAdvogado: (q) => avisados.push(q) });
+      const c = await b.obterOuCriarContato(escritorioId, "5511555500000");
+      const inicio = new Date(Date.now() + 3 * 3_600_000);
+      await b.criarAgendamento({ escritorioId, contatoId: c.id, inicio, fim: new Date(inicio.getTime() + 3_600_000), modalidade: "online", googleEventId: null });
+      const [l] = await lembretes();
+      expect(l.status).toBe("pendente");
+      expect(new Date(l.executar_em).getTime()).toBe(inicio.getTime() - 15 * 60_000);
+      expect(avisados.map((d) => new Date(d).getTime())).toEqual([inicio.getTime() - 15 * 60_000]);
+      expect(await b.proximoLembreteAdvogado()).toEqual(new Date(inicio.getTime() - 15 * 60_000));
+    });
+
+    it("vai por push quando há aparelho; WhatsApp do advogado fica de reserva", async () => {
+      const { ag } = await marcar(30);
+      await vencer();
+      await soLembreteAdvogado();
+      const wa = new CanalFalso();
+      const enviados: any[] = [];
+      const push = { enviarParaTodos: async (n: any) => { enviados.push(n); return 1; } };
+      await processarFollowups({ banco, canalPara: () => wa, push }, new Date(), 0);
+      expect(enviados).toHaveLength(1);
+      expect(enviados[0].titulo).toMatch(/^Consulta em (29|30) min \(\d\d:\d\d\): Maria Silva$/);
+      expect(enviados[0].corpo).toBe("Online · trabalhista. Caso: demitida sem receber verbas");
+      expect(enviados[0].tag).toBe(`consulta-${ag.id}`);
+      expect(enviados[0].url).toMatch(/^\/painel\/conversas\/\d+$/);
+      expect(wa.enviados).toHaveLength(0);
+      expect((await lembretes())[0].status).toBe("enviado");
+    });
+
+    it("sem aparelho com push, manda no WhatsApp pessoal do advogado (não na conversa do cliente)", async () => {
+      await marcar(30);
+      await vencer();
+      await soLembreteAdvogado();
+      const wa = new CanalFalso();
+      await processarFollowups({ banco, canalPara: () => wa, push: { enviarParaTodos: async () => 0 }, urlPublica: "https://painel.x" }, new Date(), 0);
+      expect(wa.enviados).toHaveLength(1);
+      expect(wa.enviados[0].para).toBe("5511900000000");
+      expect(wa.enviados[0].texto).toMatch(/^⏰ Consulta em \d+ min .*Maria Silva\n.*\nhttps:\/\/painel\.x\/painel\/conversas\/\d+$/s);
+      expect((await pool.query("SELECT count(*)::int n FROM mensagens")).rows[0].n).toBe(0);
+    });
+
+    it("não lembra consulta cancelada nem atrasado depois do início", async () => {
+      const a = await marcar(30, "5511555511111");
+      const b = await marcar(60, "5511555522222");
+      await banco.cancelarAgendamento(a.c.id, a.ag.id);
+      await pool.query("UPDATE followups SET status = 'pendente' WHERE agendamento_id = $1 AND tipo = 'lembrete_advogado'", [a.ag.id]);
+      await vencer();
+      await soLembreteAdvogado();
+      const wa = new CanalFalso();
+      // Servidor acordou só 2h depois: a consulta "b" já começou.
+      await processarFollowups({ banco, canalPara: () => wa }, new Date(b.inicio.getTime() + 60_000), 0);
+      expect(wa.enviados).toHaveLength(0);
+      const ls = await lembretes();
+      expect(ls.map((l: any) => l.status)).toEqual(["cancelado", "cancelado"]);
+      expect(ls[1].erro).toMatch(/já tinha começado/);
+    });
+
+    it("antecedência configurável: muda no painel, reprograma; 0 desliga", async () => {
+      const { inicio } = await marcar(180);
+      await pool.query("UPDATE escritorios SET lembrete_advogado_min = 30 WHERE id = $1", [escritorioId]);
+      await banco.reprogramarLembretesAdvogado(escritorioId);
+      let ls = (await lembretes()).filter((l: any) => l.status === "pendente");
+      expect(ls).toHaveLength(1);
+      expect(new Date(ls[0].executar_em).getTime()).toBe(inicio.getTime() - 30 * 60_000);
+
+      await pool.query("UPDATE escritorios SET lembrete_advogado_min = 0 WHERE id = $1", [escritorioId]);
+      await banco.reprogramarLembretesAdvogado(escritorioId);
+      expect((await lembretes()).filter((l: any) => l.status === "pendente")).toHaveLength(0);
+      await marcar(240, "5511555533333");
+      expect((await lembretes()).filter((l: any) => l.status === "pendente")).toHaveLength(0);
+    });
+
+    it("consulta marcada em cima da hora (menos que a antecedência) não gera lembrete", async () => {
+      await marcar(10);
+      // marcar(10) cria a consulta 10 min à frente: 10 - 15 < 0, então nada é programado.
+      expect(await lembretes()).toHaveLength(0);
+    });
   });
 
   it("advogado respondendo pelo celular pausa a assistente; ela volta depois do prazo", async () => {

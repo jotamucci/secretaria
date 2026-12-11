@@ -75,6 +75,12 @@ export function formatarDataHora(instante: Date, offset: string): string {
   return `${DIAS[l.semana]}, ${p(l.dia)}/${p(l.mes + 1)} às ${p(l.hora)}:${p(l.min)}`;
 }
 
+/** "14:00" no fuso do escritório. */
+export function formatarHora(instante: Date, offset: string): string {
+  const l = local(instante, offsetEmMinutos(offset));
+  return `${String(l.hora).padStart(2, "0")}:${String(l.min).padStart(2, "0")}`;
+}
+
 /** ISO com o fuso do escritório: "2026-12-15T14:00:00-03:00" (o que o modelo vê e devolve). */
 export function isoLocal(instante: Date, offset: string): string {
   const l = local(instante, offsetEmMinutos(offset));

@@ -5,7 +5,8 @@ import Fastify from "fastify";
 import { Atendimento } from "./atendimento.js";
 import { AgendaBanco, AgendaCombinada, GoogleAgenda, lerCredencialGoogle } from "./calendario.js";
 import { Banco, criarPool } from "./db.js";
-import { processarFollowups } from "./followups.js";
+import { deveRodarFollowups, processarFollowups } from "./followups.js";
+import { Push } from "./push.js";
 import type { Escritorio } from "./tipos.js";
 import { registrarPainel } from "./painel/rotas.js";
 import { extrairMensagem, Uazapi } from "./uazapi.js";
@@ -17,7 +18,15 @@ function exigir(nome: string): string {
 }
 
 const pool = criarPool(exigir("DATABASE_URL"));
-const banco = new Banco(pool);
+// Horário do próximo lembrete ao advogado (em memória). Permite à rota do agendador
+// rodar fora do intervalo normal só quando há lembrete vencido, sem consultar o banco à toa.
+let proximoLembreteAdvogado: number | null = null;
+const banco = new Banco(pool, {
+  aoProgramarLembreteAdvogado: (quando) => {
+    const t = new Date(quando).getTime();
+    if (proximoLembreteAdvogado == null || t < proximoLembreteAdvogado) proximoLembreteAdvogado = t;
+  },
+});
 // Lê ANTHROPIC_API_KEY. Chaves que não pertencem a um workspace exigem o ID do workspace no cabeçalho.
 const workspaceId = process.env.ANTHROPIC_WORKSPACE_ID?.trim();
 const anthropic = new Anthropic(workspaceId ? { defaultHeaders: { "anthropic-workspace-id": workspaceId } } : {});
@@ -27,6 +36,9 @@ if (google && "erro" in google) console.error(`[google] GOOGLE_SERVICE_ACCOUNT_J
 const credGoogle = google && "credencial" in google ? google.credencial : null;
 // Endereço público deste servidor. No Render, RENDER_EXTERNAL_URL já vem preenchida.
 const urlPublica = (process.env.PUBLIC_URL ?? process.env.RENDER_EXTERNAL_URL ?? "").replace(/\/+$/, "");
+
+// Push exige um endereço https (é o "subject" VAPID e a origem do painel instalado).
+const push = urlPublica.startsWith("https://") ? new Push(pool, urlPublica) : null;
 
 function canalPara(e: Escritorio) {
   if (!e.uazapi_url || !e.uazapi_token) throw new Error(`Escritório ${e.id} sem uazapi_url/uazapi_token`);
@@ -70,7 +82,8 @@ async function rodarFollowups() {
   if (rodandoFollowups) return;
   rodandoFollowups = true;
   try {
-    await processarFollowups({ banco, canalPara });
+    await processarFollowups({ banco, canalPara, push, urlPublica });
+    proximoLembreteAdvogado = (await banco.proximoLembreteAdvogado())?.getTime() ?? null;
   } catch (err) {
     app.log.error(err, "erro nos follow-ups");
   } finally {
@@ -94,7 +107,8 @@ app.get("/tarefas/followups", async (req, reply) => {
   if (!tokenValido(req)) return reply.code(401).send();
   const agora = Date.now();
   ultimaChamadaAgendador = agora;
-  if (agora - ultimaRotaFollowups < intervaloRotaSeg * 1000) return { ok: true, followups: "aguardando" };
+  if (!deveRodarFollowups(agora, ultimaRotaFollowups, intervaloRotaSeg * 1000, proximoLembreteAdvogado))
+    return { ok: true, followups: "aguardando" };
   ultimaRotaFollowups = agora;
   await rodarFollowups();
   return { ok: true, followups: "executados" };
@@ -103,6 +117,7 @@ app.get("/tarefas/followups", async (req, reply) => {
 registrarPainel(app, {
   pool, banco, anthropic, adminToken, urlPublica, canalPara,
   ultimaChamadaAgendador: () => ultimaChamadaAgendador,
+  push,
   google: {
     email: google && "email" in google ? google.email : null,
     erro: google && "erro" in google ? google.erro : null,

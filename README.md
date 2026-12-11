@@ -14,7 +14,8 @@ O WhatsApp é conectado pela **Uazapi**, uma API não oficial. O número continu
 | Atendimento | `src/atendimento.ts` | Junta mensagens em sequência, trata SAIR (opt-out), áudio, conversa pausada e advogado respondendo pelo celular |
 | Agente (Claude) | `src/agente.ts`, `src/prompt.ts` | Conversa e usa 6 ferramentas: registrar lead, consultar horários, agendar, listar, cancelar, transferir |
 | Agenda | `src/calendario.ts`, `src/horarios.ts` | Google Calendar (ou só o banco), expediente, antecedência mínima, sem horários inventados |
-| Follow-up | `src/followups.ts` | Lembrete 24h antes, mensagem pós-consulta, até 2 retornos para lead que não respondeu |
+| Follow-up | `src/followups.ts` | Lembrete 24h antes, mensagem pós-consulta, até 2 retornos para lead que não respondeu, lembrete ao advogado minutos antes da consulta |
+| Push | `src/push.ts`, `src/painel/pwa.ts` | Painel instalável na tela inicial (PWA) e notificações push para o lembrete ao advogado |
 | Painel | `src/painel/` | `/painel`: situação do sistema, conversas, leads, agenda e cadastro de escritórios (senha = `ADMIN_TOKEN`) |
 | Simulador | `src/simular.ts` | Conversa com a assistente pelo terminal, sem WhatsApp e sem banco |
 
@@ -56,9 +57,20 @@ As tabelas são criadas automaticamente a cada inicialização.
    - O endereço fica no formato `secretaria-xxxx.onrender.com`.
 3. **Manter acordado:** o plano grátis do Render "dorme" depois de 15 minutos sem acesso, e acordar leva cerca de 1 minuto. Em cron-job.org, crie uma tarefa a cada 10 minutos chamando
    `https://SEU-ENDERECO/tarefas/followups?token=SEU_ADMIN_TOKEN`.
-   Isso mantém o servidor acordado e dispara os lembretes e follow-ups. O banco só é consultado no máximo a cada 25 minutos (`FOLLOWUP_ROTA_INTERVALO_SEG`), porque o Neon grátis tem 100 horas de processamento por mês e só economiza quando hiberna (após 5 minutos parado). Os lembretes podem sair até ~30 minutos depois do horário previsto.
+   Isso mantém o servidor acordado e dispara os lembretes e follow-ups. O banco só é consultado no máximo a cada 25 minutos (`FOLLOWUP_ROTA_INTERVALO_SEG`), porque o Neon grátis tem 100 horas de processamento por mês e só economiza quando hiberna (após 5 minutos parado). Os lembretes podem sair até ~30 minutos depois do horário previsto. A exceção é o lembrete ao advogado: quando um deles vence, a próxima chamada do agendador consulta o banco na hora. Para esse lembrete chegar a tempo, prefira a tarefa **a cada 5 minutos** (com 10 minutos, um lembrete de 15 minutos pode chegar com só 5 de folga).
 
 Não use isso com clientes pagantes: o plano grátis não tem garantia nem backup.
+
+## Lembrete ao advogado antes da consulta
+
+Cada consulta marcada gera um aviso ao advogado minutos antes (padrão: 15; mude ou desligue com 0 no cadastro do escritório, campo *Lembrar o advogado antes da consulta*). Mudar a antecedência reprograma os lembretes ainda não enviados. Se o servidor só acordar depois do início da consulta, o lembrete é descartado.
+
+O aviso vai como **notificação push** para os aparelhos ativados; se não houver nenhum (ou todos falharem), vai para o **WhatsApp pessoal do advogado**. Para ativar no celular:
+
+1. Precisa de `PUBLIC_URL` com https (no Render já vem). As chaves do push são geradas sozinhas e guardadas no banco.
+2. **iPhone (iOS 16.4 ou mais novo):** abra o painel no Safari, toque em **Compartilhar → Adicionar à Tela de Início**, abra o painel **pelo ícone**, entre com a senha e, na tela Início, toque em **Ativar neste aparelho**. Fora do app instalado o iPhone não recebe push.
+3. **Android/computador:** na tela Início do painel, toque em **Ativar neste aparelho** (instalar é opcional).
+4. Use **Enviar teste** para conferir. Todo aparelho ativado recebe os lembretes de todos os escritórios.
 
 ## Google Agenda (opcional)
 

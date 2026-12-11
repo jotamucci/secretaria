@@ -34,6 +34,7 @@ export interface DadosEscritorio {
   atende_online: boolean;
   duracao_consulta_min: number;
   antecedencia_min_horas: number;
+  lembrete_advogado_min: number;
   horarios: Horarios;
   instrucoes_extras: string | null;
   uazapi_url: string | null;
@@ -86,6 +87,8 @@ export function lerFormularioEscritorio(f: Record<string, unknown>): DadosEscrit
     atende_online: atendeOnline,
     duracao_consulta_min: inteiro(f.duracao_consulta_min, "Duração da consulta (min)", 15, 240),
     antecedencia_min_horas: inteiro(f.antecedencia_min_horas, "Antecedência mínima (h)", 0, 168),
+    // Formulários antigos não mandam o campo: vale o padrão de 15 minutos.
+    lembrete_advogado_min: texto(f.lembrete_advogado_min) === "" ? 15 : inteiro(f.lembrete_advogado_min, "Lembrete ao advogado (min)", 0, 240),
     horarios,
     instrucoes_extras: opcional(f.instrucoes_extras),
     uazapi_url: url || null,
