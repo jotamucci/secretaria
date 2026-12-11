@@ -184,11 +184,15 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
           itens.push({ ok: true, titulo, detalhe: `Acessando a agenda ${h(e.google_calendar_id)}: a assistente evita os compromissos do advogado e cria as consultas lá.` });
         } catch (err) {
           const msg = (err as Error).message;
+          const apiDesligada = msg.match(/has not been used in project (\d+)|SERVICE_DISABLED/i);
           const naoCompartilhada = /notFound|not found|forbidden|403|404/i.test(msg);
+          const projeto = apiDesligada?.[1] ?? "";
           itens.push({
             ok: false,
             titulo,
-            detalhe: naoCompartilhada
+            detalhe: apiDesligada
+              ? `A Google Calendar API não está ativada no projeto do Google Cloud${projeto ? ` (nº ${h(projeto)})` : ""}. <a href="https://console.cloud.google.com/apis/library/calendar-json.googleapis.com${projeto ? `?project=${h(projeto)}` : ""}" target="_blank" rel="noopener">Abrir e clicar em Ativar</a>; depois espere uns 5 minutos e recarregue esta página.`
+              : naoCompartilhada
               ? `Sem acesso à agenda ${h(e.google_calendar_id)}. ${compartilhar} Confira também se o e-mail da agenda está certo.`
               : `Erro ao acessar a agenda: ${h(msg.slice(0, 200))}`,
           });
