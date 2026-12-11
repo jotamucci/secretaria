@@ -46,6 +46,12 @@ const avisoDe = (req: Req) => {
 export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
   const seguro = d.urlPublica.startsWith("https://");
   const limite = new LimiteTentativas();
+  // O navegador pode preencher sozinho o campo do token com a senha salva do painel.
+  // Esse valor nunca é um token da Uazapi: é descartado e o token atual é mantido.
+  const semSenhaDoPainel = <T extends { uazapi_token?: string }>(dados: T): T => {
+    if (dados.uazapi_token && senhaConfere(dados.uazapi_token, d.adminToken)) delete dados.uazapi_token;
+    return dados;
+  };
   const offsetDe = (e?: { fuso_offset?: string } | null) => offsetEmMinutos(e?.fuso_offset ?? "-03:00");
 
   // Formulários HTML chegam como application/x-www-form-urlencoded.
@@ -537,7 +543,7 @@ ${secao(4, "Assistente", "Regras específicas deste escritório e quando ela vol
 <label class="caixa"><input type="checkbox" name="ativo" ${e?.ativo !== false ? "checked" : ""}>Escritório ativo (a assistente responde)</label>`)}
 ${secao(5, "WhatsApp", "Dados da instância na Uazapi.", `
 <label>URL do servidor da Uazapi</label><input name="uazapi_url" value="${v(e?.uazapi_url)}" placeholder="https://seuservidor.uazapi.com">
-<label>Token da instância</label><input name="uazapi_token" type="password" autocomplete="off" placeholder="${e?.uazapi_token ? "já cadastrado (deixe em branco para manter)" : "cole o token da instância"}">`)}
+<label>Token da instância</label><input name="uazapi_token" type="text" class="segredo" autocomplete="off" autocapitalize="off" spellcheck="false" data-lpignore="true" data-1p-ignore placeholder="${e?.uazapi_token ? "já cadastrado (deixe em branco para manter)" : "cole o token da instância"}">`)}
 </div>
 <div class="barra-salvar"><button>Salvar</button><a class="botao secundario" href="/painel/escritorios">Cancelar</a></div>
 </form>`;
@@ -551,7 +557,7 @@ ${secao(5, "WhatsApp", "Dados da instância na Uazapi.", `
   app.post("/painel/escritorios/novo", async (req, rep) => {
     let dados;
     try {
-      dados = lerFormularioEscritorio(corpo(req));
+      dados = semSenhaDoPainel(lerFormularioEscritorio(corpo(req)));
     } catch (err) {
       rep.type("text/html");
       return pagina({ titulo: "Novo escritório", ativo: "escritorios", aviso: { texto: (err as Error).message, erro: true }, corpo: `${topo("Novo escritório", "Preencha os dados; depois você conecta o WhatsApp.")}${formularioEscritorio(formParaEscritorio(corpo(req)), "/painel/escritorios/novo")}` });
@@ -591,7 +597,7 @@ ${formularioEscritorio(e, `/painel/escritorios/${e.id}`)}`,
     const id = idParam(req);
     let dados;
     try {
-      dados = lerFormularioEscritorio(corpo(req));
+      dados = semSenhaDoPainel(lerFormularioEscritorio(corpo(req)));
     } catch (err) {
       // Reexibe o formulário com o que foi digitado, para não perder as alterações.
       const atual: Escritorio | undefined = (await d.pool.query("SELECT * FROM escritorios WHERE id = $1", [id])).rows[0];

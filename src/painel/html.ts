@@ -88,6 +88,7 @@ label{display:block;font-weight:600;font-size:13px;margin:14px 0 6px;color:#2b34
 input,textarea,select{width:100%;padding:10px 12px;border:1px solid var(--borda-forte);border-radius:10px;font:inherit;background:#fff;color:var(--texto);transition:border-color .15s,box-shadow .15s}
 input:focus,textarea:focus,select:focus{outline:none;border-color:var(--tinta);box-shadow:0 0 0 3px rgba(20,33,61,.12)}
 input::placeholder,textarea::placeholder{color:#a0a7b6}
+input.segredo:not(:placeholder-shown){-webkit-text-security:disc}
 textarea{min-height:90px;resize:vertical}
 .caixa{display:flex;align-items:center;gap:9px;font-weight:500;margin:14px 0 0;cursor:pointer}.caixa input{width:18px;height:18px;margin:0;accent-color:var(--tinta)}
 .ajuda{color:var(--suave);font-size:12.5px;margin-top:5px}
