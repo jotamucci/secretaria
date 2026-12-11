@@ -115,7 +115,8 @@ app.get("/tarefas/followups", async (req, reply) => {
 });
 
 registrarPainel(app, {
-  pool, banco, anthropic, adminToken, urlPublica, canalPara,
+  pool, banco, anthropic, adminToken, urlPublica, canalPara, agendaPara,
+  eventosGoogle: (e, de, ate) => (e.google_calendar_id && credGoogle ? new GoogleAgenda(credGoogle, e.google_calendar_id).eventos(de, ate) : null),
   ultimaChamadaAgendador: () => ultimaChamadaAgendador,
   push,
   google: {

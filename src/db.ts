@@ -202,6 +202,14 @@ export class Banco implements Repositorio {
     return { googleEventId: r.rows[0].google_event_id as string | null };
   }
 
+  /** Consulta marcada à mão sem avisar o cliente: cancela o lembrete e a mensagem pós-consulta dele (o do advogado fica). */
+  async cancelarFollowupsAoCliente(agendamentoId: number) {
+    await this.pool.query(
+      "UPDATE followups SET status = 'cancelado' WHERE agendamento_id = $1 AND tipo IN ('lembrete_consulta','pos_consulta') AND status = 'pendente'",
+      [agendamentoId],
+    );
+  }
+
   async pausarBot(contatoId: number, motivo: string) {
     // Pausa por transferência só termina quando o advogado responder (zera a marca da última resposta dele).
     await this.pool.query("UPDATE contatos SET bot_pausado = TRUE, motivo_pausa = $2, ultima_msg_humano_em = NULL WHERE id = $1", [contatoId, motivo]);

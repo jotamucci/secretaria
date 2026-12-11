@@ -37,7 +37,8 @@ function claudeFalso(roteiro: () => Array<{ ferramenta: string; args: any }>, re
 }
 
 d("fluxo completo", () => {
-  const pool = criarPool(url!);
+  // describe.skip ainda executa este corpo: sem banco, não cria o pool.
+  const pool = url ? criarPool(url) : (null as unknown as ReturnType<typeof criarPool>);
   const banco = new Banco(pool);
   let escritorioId: number;
   let escritorio: Escritorio;
@@ -60,7 +61,7 @@ d("fluxo completo", () => {
     escritorioId = r.rows[0].id;
     escritorio = await banco.escritorioPorId(escritorioId);
   });
-  afterAll(() => pool.end());
+  afterAll(() => pool?.end());
 
   function montar(client: any, google?: Agenda) {
     const wa = new CanalFalso();
