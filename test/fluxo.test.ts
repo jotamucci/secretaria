@@ -3,7 +3,8 @@
 
 import { afterAll, beforeEach, describe, expect, it } from "vitest";
 import { Atendimento } from "../src/atendimento.js";
-import { AgendaBanco } from "../src/calendario.js";
+import { AgendaBanco, AgendaCombinada, AgendaMemoria } from "../src/calendario.js";
+import type { Agenda } from "../src/tipos.js";
 import { Banco, criarPool } from "../src/db.js";
 import { processarFollowups } from "../src/followups.js";
 import type { Escritorio } from "../src/tipos.js";
@@ -61,9 +62,10 @@ d("fluxo completo", () => {
   });
   afterAll(() => pool.end());
 
-  function montar(client: any) {
+  function montar(client: any, google?: Agenda) {
     const wa = new CanalFalso();
-    const at = new Atendimento({ banco, canalPara: () => wa, anthropic: client, agendaPara: (e) => new AgendaBanco(pool, e.id) }, 20);
+    const agendaPara = (e: Escritorio) => (google ? new AgendaCombinada(google, new AgendaBanco(pool, e.id)) : new AgendaBanco(pool, e.id));
+    const at = new Atendimento({ banco, canalPara: () => wa, anthropic: client, agendaPara }, 20);
     return { wa, at };
   }
 
@@ -211,5 +213,56 @@ d("fluxo completo", () => {
     await at.ocioso();
     expect(chamadas).toBe(0);
     expect((await pool.query("SELECT count(*)::int n FROM contatos")).rows[0].n).toBe(0);
+  });
+
+  it("com Google Agenda: evita compromissos do advogado, cria e apaga o evento", async () => {
+    const google = new AgendaMemoria();
+    const sonda = claudeFalso(() => [{ ferramenta: "consultar_horarios", args: { dias: 3 } }]);
+    const { at } = montar(sonda.client, google);
+    await at.receber(escritorio, msg("quero marcar"));
+    await at.ocioso();
+    const primeiro = sonda.resultados[0].split("\n")[1].split(" = ")[0];
+
+    // O advogado marca uma audiência nesse horário direto no Google: ele some das opções.
+    google.eventos.set("audiencia", { inicio: new Date(primeiro), fim: new Date(new Date(primeiro).getTime() + 3_600_000), titulo: "Audiência" });
+    const sonda2 = claudeFalso(() => [{ ferramenta: "consultar_horarios", args: { dias: 3 } }]);
+    const { at: at2 } = montar(sonda2.client, google);
+    await at2.receber(escritorio, msg("e agora?"));
+    await at2.ocioso();
+    expect(sonda2.resultados[0]).not.toContain(primeiro);
+
+    const segundo = sonda2.resultados[0].split("\n")[1].split(" = ")[0];
+    const ag = claudeFalso(() => [{ ferramenta: "agendar_consulta", args: { inicio: segundo, modalidade: "presencial", nome_cliente: "Maria" } }]);
+    const { at: at3 } = montar(ag.client, google);
+    await at3.receber(escritorio, msg("pode ser"));
+    await at3.ocioso();
+    expect(ag.resultados[0]).toMatch(/^Agendado/);
+    const linha = (await pool.query("SELECT id, google_event_id FROM agendamentos")).rows[0];
+    expect(google.eventos.has(linha.google_event_id)).toBe(true);
+
+    const canc = claudeFalso(() => [{ ferramenta: "cancelar_consulta", args: { agendamento_id: linha.id } }]);
+    const { at: at4 } = montar(canc.client, google);
+    await at4.receber(escritorio, msg("preciso cancelar"));
+    await at4.ocioso();
+    expect(canc.resultados[0]).toBe("Consulta cancelada.");
+    expect(google.eventos.has(linha.google_event_id)).toBe(false);
+  });
+
+  it("se o Google falhar ao criar o evento, a consulta fica marcada e o advogado é avisado", async () => {
+    const google = new AgendaMemoria();
+    google.criarEvento = async () => { throw new Error("Google fora do ar"); };
+    const sonda = claudeFalso(() => [{ ferramenta: "consultar_horarios", args: { dias: 3 } }]);
+    const { at } = montar(sonda.client, google);
+    await at.receber(escritorio, msg("quero marcar"));
+    await at.ocioso();
+    const horario = sonda.resultados[0].split("\n")[1].split(" = ")[0];
+
+    const ag = claudeFalso(() => [{ ferramenta: "agendar_consulta", args: { inicio: horario, modalidade: "presencial", nome_cliente: "Maria" } }]);
+    const { wa, at: at2 } = montar(ag.client, google);
+    await at2.receber(escritorio, msg("pode ser"));
+    await at2.ocioso();
+    expect(ag.resultados[0]).toMatch(/^Agendado/);
+    expect((await pool.query("SELECT google_event_id FROM agendamentos")).rows).toEqual([{ google_event_id: null }]);
+    expect(wa.enviados.some((m) => m.para === "5511900000000" && /Google Agenda/.test(m.texto))).toBe(true);
   });
 });

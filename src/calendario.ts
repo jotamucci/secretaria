@@ -45,6 +45,36 @@ export class GoogleAgenda implements Agenda {
   }
 }
 
+/** Lê a chave JSON da conta de serviço. Devolve o e-mail dela (com quem o advogado compartilha a agenda) ou um erro legível. */
+export function lerCredencialGoogle(json: string | undefined): { credencial: string; email: string } | { erro: string } | null {
+  if (!json?.trim()) return null;
+  try {
+    const c = JSON.parse(json);
+    if (!c.client_email || !c.private_key) return { erro: "o JSON não tem client_email e private_key. Use a chave da conta de serviço (Chaves → Adicionar chave → JSON)." };
+    return { credencial: json, email: String(c.client_email) };
+  } catch {
+    return { erro: "o conteúdo não é um JSON válido. Cole o arquivo inteiro, do { ao }." };
+  }
+}
+
+/**
+ * Google + banco: considera ocupado tanto o que está no Google Agenda do advogado quanto
+ * as consultas já marcadas no sistema (cobre o caso de um evento que não chegou ao Google).
+ */
+export class AgendaCombinada implements Agenda {
+  constructor(private google: Agenda, private banco: Agenda) {}
+  async ocupados(de: Date, ate: Date) {
+    const [g, b] = await Promise.all([this.google.ocupados(de, ate), this.banco.ocupados(de, ate)]);
+    return [...g, ...b];
+  }
+  criarEvento(e: { inicio: Date; fim: Date; titulo: string; descricao: string }) {
+    return this.google.criarEvento(e);
+  }
+  removerEvento(id: string) {
+    return this.google.removerEvento(id);
+  }
+}
+
 /** Sem Google: considera ocupados apenas os horários já agendados no próprio sistema. */
 export class AgendaBanco implements Agenda {
   constructor(private pool: Pool, private escritorioId: number) {}

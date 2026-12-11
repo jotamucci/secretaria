@@ -110,15 +110,33 @@ export async function responder(ent: EntradaAgente): Promise<SaidaAgente> {
 
         const fim = new Date(inicio.getTime() + e.duracao_consulta_min * 60_000);
         ficha.nome = a.nome_cliente;
-        const eventoId = await agenda.criarEvento({
-          inicio,
-          fim,
-          titulo: `Consulta (${a.modalidade}) - ${a.nome_cliente}`,
-          descricao: `WhatsApp: +${contato.wa_id}\nÁrea: ${ficha.area_direito ?? "-"}\nResumo: ${ficha.resumo_caso ?? "-"}\n(agendado pela assistente virtual)`,
-        });
-        const ag = await repo.criarAgendamento({
-          escritorioId: e.id, contatoId: contato.id, inicio, fim, modalidade: a.modalidade, googleEventId: eventoId,
-        });
+        // Uma falha no Google Agenda não impede a consulta: ela fica no sistema e o advogado é avisado.
+        let eventoId: string | null = null;
+        let falhaAgenda = "";
+        try {
+          eventoId = await agenda.criarEvento({
+            inicio,
+            fim,
+            titulo: `Consulta (${a.modalidade}) - ${a.nome_cliente}`,
+            descricao: `WhatsApp: +${contato.wa_id}\nÁrea: ${ficha.area_direito ?? "-"}\nResumo: ${ficha.resumo_caso ?? "-"}\n(agendado pela assistente virtual)`,
+          });
+        } catch (err) {
+          falhaAgenda = (err as Error).message.slice(0, 150);
+        }
+        let ag;
+        try {
+          ag = await repo.criarAgendamento({
+            escritorioId: e.id, contatoId: contato.id, inicio, fim, modalidade: a.modalidade, googleEventId: eventoId,
+          });
+        } catch (err) {
+          // Não deixa no Google um evento de consulta que não foi marcada.
+          if (eventoId) await agenda.removerEvento(eventoId).catch(() => {});
+          throw err;
+        }
+        if (falhaAgenda)
+          await efeitos
+            .alertarAdvogado(`Consulta marcada com ${a.nome_cliente} (+${contato.wa_id}) em ${formatarDataHora(inicio, e.fuso_offset)}, mas não consegui colocá-la no Google Agenda (${falhaAgenda}). Anote na sua agenda.`)
+            .catch(() => {});
         await repo.atualizarLead(contato.id, { nome: a.nome_cliente, status: "agendado" });
         ficha.status = "agendado";
         return `Agendado (#${ag.id}) para ${formatarDataHora(inicio, e.fuso_offset)}, ${a.modalidade}.` +
@@ -144,7 +162,15 @@ export async function responder(ent: EntradaAgente): Promise<SaidaAgente> {
       run: seguro(async (a) => {
         const r = await repo.cancelarAgendamento(contato.id, a.agendamento_id);
         if (!r) return "ERRO: agendamento não encontrado para este cliente.";
-        if (r.googleEventId) await agenda.removerEvento(r.googleEventId);
+        if (r.googleEventId) {
+          try {
+            await agenda.removerEvento(r.googleEventId);
+          } catch {
+            await efeitos
+              .alertarAdvogado(`A consulta #${a.agendamento_id} de +${contato.wa_id} foi cancelada, mas não consegui apagá-la do Google Agenda. Apague manualmente.`)
+              .catch(() => {});
+          }
+        }
         return "Consulta cancelada.";
       }),
     }),

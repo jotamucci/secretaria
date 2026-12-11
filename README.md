@@ -60,6 +60,18 @@ As tabelas são criadas automaticamente a cada inicialização.
 
 Não use isso com clientes pagantes: o plano grátis não tem garantia nem backup.
 
+## Google Agenda (opcional)
+
+Com a agenda ligada, a assistente não oferece horários em que o advogado já tem compromisso (audiências, reuniões) e cria cada consulta na agenda dele. As consultas marcadas pelo próprio sistema continuam contando como ocupadas, mesmo que o Google falhe.
+
+1. No Google Cloud Console, crie um projeto e ative a **Google Calendar API**.
+2. Em *IAM e administrador → Contas de serviço*, crie uma conta de serviço. Em *Chaves → Adicionar chave → JSON*, baixe o arquivo.
+3. No Render, crie a variável `GOOGLE_SERVICE_ACCOUNT_JSON` com o conteúdo inteiro do arquivo.
+4. O advogado compartilha a agenda dele com o e-mail da conta de serviço (aparece na tela Início do painel), com a permissão **Fazer alterações nos eventos**.
+5. No cadastro do escritório, preencha *Google Agenda* com o e-mail da agenda e salve. A tela Início mostra se o acesso funcionou.
+
+Se o Google falhar ao criar um evento, a consulta fica marcada no sistema e o advogado recebe um aviso no WhatsApp para anotá-la.
+
 ## Painel
 
 Abra `https://SEU-SERVIDOR/painel` e entre com o valor de `ADMIN_TOKEN`.

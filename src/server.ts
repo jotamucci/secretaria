@@ -3,7 +3,7 @@
 import Anthropic from "@anthropic-ai/sdk";
 import Fastify from "fastify";
 import { Atendimento } from "./atendimento.js";
-import { AgendaBanco, GoogleAgenda } from "./calendario.js";
+import { AgendaBanco, AgendaCombinada, GoogleAgenda, lerCredencialGoogle } from "./calendario.js";
 import { Banco, criarPool } from "./db.js";
 import { processarFollowups } from "./followups.js";
 import type { Escritorio } from "./tipos.js";
@@ -22,7 +22,9 @@ const banco = new Banco(pool);
 const workspaceId = process.env.ANTHROPIC_WORKSPACE_ID?.trim();
 const anthropic = new Anthropic(workspaceId ? { defaultHeaders: { "anthropic-workspace-id": workspaceId } } : {});
 const adminToken = exigir("ADMIN_TOKEN");
-const credGoogle = process.env.GOOGLE_SERVICE_ACCOUNT_JSON;
+const google = lerCredencialGoogle(process.env.GOOGLE_SERVICE_ACCOUNT_JSON);
+if (google && "erro" in google) console.error(`[google] GOOGLE_SERVICE_ACCOUNT_JSON inválida: ${google.erro}`);
+const credGoogle = google && "credencial" in google ? google.credencial : null;
 // Endereço público deste servidor. No Render, RENDER_EXTERNAL_URL já vem preenchida.
 const urlPublica = (process.env.PUBLIC_URL ?? process.env.RENDER_EXTERNAL_URL ?? "").replace(/\/+$/, "");
 
@@ -31,12 +33,16 @@ function canalPara(e: Escritorio) {
   return new Uazapi(e.uazapi_url, e.uazapi_token);
 }
 
+function agendaPara(e: Escritorio) {
+  const banco = new AgendaBanco(pool, e.id);
+  return e.google_calendar_id && credGoogle ? new AgendaCombinada(new GoogleAgenda(credGoogle, e.google_calendar_id), banco) : banco;
+}
+
 const atendimento = new Atendimento({
   banco,
   anthropic,
   canalPara,
-  agendaPara: (e) =>
-    e.google_calendar_id && credGoogle ? new GoogleAgenda(credGoogle, e.google_calendar_id) : new AgendaBanco(pool, e.id),
+  agendaPara,
 });
 
 const app = Fastify({ logger: { level: "info" }, bodyLimit: 5 * 1024 * 1024 });
@@ -94,6 +100,18 @@ app.get("/tarefas/followups", async (req, reply) => {
   return { ok: true, followups: "executados" };
 });
 
-registrarPainel(app, { pool, banco, anthropic, adminToken, urlPublica, canalPara, ultimaChamadaAgendador: () => ultimaChamadaAgendador });
+registrarPainel(app, {
+  pool, banco, anthropic, adminToken, urlPublica, canalPara,
+  ultimaChamadaAgendador: () => ultimaChamadaAgendador,
+  google: {
+    email: google && "email" in google ? google.email : null,
+    erro: google && "erro" in google ? google.erro : null,
+    testar: async (calendarId) => {
+      if (!credGoogle) throw new Error("sem credencial");
+      const agora = new Date();
+      await new GoogleAgenda(credGoogle, calendarId).ocupados(agora, new Date(agora.getTime() + 86_400_000));
+    },
+  },
+});
 
 await app.listen({ port: Number(process.env.PORT ?? 3000), host: "0.0.0.0" });

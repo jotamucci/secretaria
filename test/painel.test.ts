@@ -64,3 +64,13 @@ describe("sessão do painel", () => {
 });
 
 it("escapa HTML", () => expect(h(`<script>"x"&'y'`)).toBe("&lt;script&gt;&quot;x&quot;&amp;&#39;y&#39;"));
+
+import { lerCredencialGoogle } from "../src/calendario.js";
+describe("credencial do Google", () => {
+  it("lê o e-mail da conta de serviço e explica erros", () => {
+    expect(lerCredencialGoogle(undefined)).toBeNull();
+    expect(lerCredencialGoogle(JSON.stringify({ client_email: "robo@proj.iam.gserviceaccount.com", private_key: "k" }))).toMatchObject({ email: "robo@proj.iam.gserviceaccount.com" });
+    expect(lerCredencialGoogle("psql 'abc'")).toMatchObject({ erro: expect.stringMatching(/JSON válido/) });
+    expect(lerCredencialGoogle("{}")).toMatchObject({ erro: expect.stringMatching(/client_email/) });
+  });
+});

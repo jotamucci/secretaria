@@ -24,6 +24,8 @@ export interface DepsPainel {
   canalPara: (e: Escritorio) => Uazapi;
   /** Quando o agendador externo chamou /tarefas/followups pela última vez (desde que o servidor subiu). */
   ultimaChamadaAgendador: () => number | null;
+  /** Situação da integração com o Google Agenda (conta de serviço). */
+  google?: { email: string | null; erro: string | null; testar: (calendarId: string) => Promise<void> };
 }
 
 type Req = FastifyRequest;
@@ -157,6 +159,40 @@ export function registrarPainel(app: FastifyInstance, d: DepsPainel) {
         }
       } catch (err) {
         itens.push({ ok: false, titulo, detalhe: `Não consegui falar com a Uazapi: ${h((err as Error).message.slice(0, 200))}` });
+      }
+    }
+
+    // Google Agenda (opcional): mostra o e-mail com quem compartilhar e testa o acesso a cada agenda.
+    const g = d.google;
+    const comAgenda = escritorios.filter((e) => e.google_calendar_id);
+    if (g?.erro) {
+      itens.push({ ok: false, titulo: "Google Agenda", detalhe: `A variável GOOGLE_SERVICE_ACCOUNT_JSON no Render está inválida: ${h(g.erro)}` });
+    } else if (!g?.email) {
+      itens.push(
+        comAgenda.length
+          ? { ok: false, titulo: "Google Agenda", detalhe: "Há escritório com Google Agenda preenchido, mas falta a variável GOOGLE_SERVICE_ACCOUNT_JSON no Render. Por enquanto a assistente só enxerga as consultas marcadas por ela." }
+          : { ok: null, titulo: "Google Agenda", detalhe: "Não ligado. A assistente só enxerga as consultas que ela mesma marcou, não os outros compromissos do advogado." },
+      );
+    } else {
+      const compartilhar = `Compartilhe a agenda com <b>${h(g.email)}</b>, permissão "Fazer alterações nos eventos".`;
+      if (!comAgenda.length)
+        itens.push({ ok: null, titulo: "Google Agenda", detalhe: `Credencial instalada. ${compartilhar} Depois preencha o campo Google Agenda no cadastro do escritório.` });
+      for (const e of comAgenda) {
+        const titulo = `Google Agenda · ${h(e.nome)}`;
+        try {
+          await g.testar(e.google_calendar_id!);
+          itens.push({ ok: true, titulo, detalhe: `Acessando a agenda ${h(e.google_calendar_id)}: a assistente evita os compromissos do advogado e cria as consultas lá.` });
+        } catch (err) {
+          const msg = (err as Error).message;
+          const naoCompartilhada = /notFound|not found|forbidden|403|404/i.test(msg);
+          itens.push({
+            ok: false,
+            titulo,
+            detalhe: naoCompartilhada
+              ? `Sem acesso à agenda ${h(e.google_calendar_id)}. ${compartilhar} Confira também se o e-mail da agenda está certo.`
+              : `Erro ao acessar a agenda: ${h(msg.slice(0, 200))}`,
+          });
+        }
       }
     }
 
@@ -487,7 +523,9 @@ ${secao(3, "Horários", "Quando a assistente pode marcar consultas. Use <b>09:00
   <div><label>Antecedência mínima (horas)</label><input name="antecedencia_min_horas" type="number" min="0" value="${v(e?.antecedencia_min_horas ?? 2)}"></div>
 </div>
 <label>Google Agenda (opcional)</label><input name="google_calendar_id" value="${v(e?.google_calendar_id)}" placeholder="agenda-da-ana@gmail.com">
-<div class="ajuda">E-mail da agenda que deve receber as consultas.</div>`)}
+<div class="ajuda">E-mail da agenda do advogado. ${d.google?.email
+  ? `Antes, compartilhe essa agenda com <b>${h(d.google.email)}</b> com a permissão "Fazer alterações nos eventos".`
+  : "Só funciona depois de cadastrar a variável GOOGLE_SERVICE_ACCOUNT_JSON no Render."}</div>`)}
 ${secao(4, "Assistente", "Regras específicas deste escritório e quando ela volta a responder.", `
 <label>Instruções específicas (opcional)</label>
 <textarea name="instrucoes_extras" placeholder="Ex.: A primeira consulta é gratuita. Não atendemos aos sábados em dezembro.">${v(e?.instrucoes_extras)}</textarea>
