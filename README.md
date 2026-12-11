@@ -15,6 +15,7 @@ O WhatsApp é conectado pela **Uazapi**, uma API não oficial. O número continu
 | Agente (Claude) | `src/agente.ts`, `src/prompt.ts` | Conversa e usa 6 ferramentas: registrar lead, consultar horários, agendar, listar, cancelar, transferir |
 | Agenda | `src/calendario.ts`, `src/horarios.ts` | Google Calendar (ou só o banco), expediente, antecedência mínima, sem horários inventados |
 | Follow-up | `src/followups.ts` | Lembrete 24h antes, mensagem pós-consulta, até 2 retornos para lead que não respondeu |
+| Painel | `src/painel/` | `/painel`: situação do sistema, conversas, leads, agenda e cadastro de escritórios (senha = `ADMIN_TOKEN`) |
 | Simulador | `src/simular.ts` | Conversa com a assistente pelo terminal, sem WhatsApp e sem banco |
 
 Regras de ética embutidas no prompt (`src/prompt.ts`): a assistente se identifica como virtual, não dá orientação jurídica, não fala de honorários, não promete resultado, pede só os dados mínimos e não insiste com quem não quer. Revise esse texto com cuidado: ele é o que mais importa para o risco junto à OAB.
@@ -59,32 +60,29 @@ As tabelas são criadas automaticamente a cada inicialização.
 
 Não use isso com clientes pagantes: o plano grátis não tem garantia nem backup.
 
-## Cadastrar um escritório (por enquanto, via SQL)
+## Painel
 
-```sql
-INSERT INTO escritorios (nome, advogado_nome, advogado_whatsapp, areas_atuacao, endereco, horarios,
-                         uazapi_url, uazapi_token)
-VALUES ('Souza Advocacia', 'Dra. Ana Souza', '5511999999999',
-        'direito trabalhista e previdenciário', 'Av. Paulista, 1000, sala 52',
-        '{"1":[["09:00","12:00"],["14:00","18:00"]],"3":[["09:00","12:00"]]}',
-        'https://seuservidor.uazapi.com', 'TOKEN_DA_INSTANCIA')
-RETURNING id;
-```
+Abra `https://SEU-SERVIDOR/painel` e entre com o valor de `ADMIN_TOKEN`.
 
-Dias da semana: 0 = domingo ... 6 = sábado. `advogado_whatsapp` é o celular **pessoal** do advogado, que recebe os alertas; não use o mesmo número do escritório. Para usar o Google Calendar, o advogado compartilha a agenda com o e-mail da conta de serviço, com a permissão "Fazer alterações nos eventos".
+- **Início:** checklist do que está funcionando (banco, Claude, agendador, WhatsApp de cada escritório).
+- **Escritórios:** cadastro e edição (horários, áreas, dados da Uazapi) e o botão **Conectar WhatsApp**.
+- **Conversas / Leads:** histórico de cada contato, ficha, pausar e retomar a assistente.
+- **Agenda:** consultas, marcar comparecimento ou falta, e as mensagens programadas.
+
+Por enquanto há um único acesso (o seu). Antes de dar acesso aos advogados, é preciso separar usuários por escritório.
 
 ## Conectar a Uazapi
 
 1. Na Uazapi, crie uma instância e conecte o WhatsApp do escritório pelo QR code.
 2. Anote a URL do servidor (ex.: `https://seuservidor.uazapi.com`) e o **token da instância**.
-3. Cadastre o escritório no banco (seção acima), preenchendo `uazapi_url` e `uazapi_token`.
-4. No navegador, abra `https://SEU-SERVIDOR/admin/escritorios/ID/conectar?token=SEU_ADMIN_TOKEN`, trocando `ID` pelo número do escritório. Isso configura o webhook da instância apontando para este servidor.
+3. No painel, em **Escritórios → Novo escritório**, preencha os dados, incluindo a URL e o token, e salve.
+4. Clique em **Conectar WhatsApp**. Na tela **Início**, o item do escritório deve ficar verde.
 5. De outro celular, mande uma mensagem para o número do escritório.
 
 ## O que falta antes de vender (em ordem de prioridade)
 
 1. **Termo de ciência do risco** de bloqueio do número, assinado por cada escritório.
-2. **Painel do advogado** para ver leads, agendamentos e a ficha de cada contato (as conversas ele já responde pelo celular).
+2. **Acesso por advogado** no painel, cada um vendo só o próprio escritório.
 3. **Onboarding self-service:** conectar o QR code da Uazapi, o Google por OAuth (em vez de conta de serviço) e cadastrar expediente sem SQL.
 4. **LGPD.** Termos de uso e contrato de operador de dados com cada escritório, política de retenção (apagar conversas após X meses), registro de consentimento e criptografia do banco.
 5. **Transcrição de áudio.** No Brasil, muita gente manda áudio. Hoje a assistente pede para a pessoa escrever.

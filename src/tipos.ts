@@ -11,6 +11,7 @@ export interface Escritorio {
   uazapi_token: string | null;
   webhook_segredo: string | null;
   retomar_bot_horas: number;
+  ativo: boolean;
   areas_atuacao: string;
   endereco: string | null;
   atende_online: boolean;

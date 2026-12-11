@@ -80,9 +80,38 @@ export class Uazapi implements Canal {
     );
   }
 
-  /** Configura o webhook da instância para apontar para este servidor. */
+  private async get(caminho: string): Promise<any> {
+    const r = await fetch(`${this.baseUrl.replace(/\/+$/, "")}${caminho}`, {
+      headers: { token: this.token },
+      signal: AbortSignal.timeout(15_000),
+    });
+    const json = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(`Uazapi ${caminho} ${r.status}: ${json?.message_ptbr ?? json?.error ?? JSON.stringify(json)}`);
+    return json;
+  }
+
+  /** Situação da conexão do número (GET /instance/status). */
+  async status(): Promise<{ conectado: boolean; estado: string; nomePerfil: string | null }> {
+    const r = await this.get("/instance/status");
+    return {
+      conectado: r?.status?.connected === true && r?.status?.loggedIn !== false,
+      estado: String(r?.instance?.status ?? (r?.status?.connected ? "connected" : "desconhecido")),
+      nomePerfil: r?.instance?.profileName ?? null,
+    };
+  }
+
+  /** Webhooks configurados na instância (GET /webhook). */
+  async webhooks(): Promise<Array<{ id?: string; enabled?: boolean; url?: string }>> {
+    const r = await this.get("/webhook");
+    return Array.isArray(r) ? r : [];
+  }
+
+  /** Configura o webhook da instância para apontar para este servidor (atualiza o nosso, se já existir). */
   async configurarWebhook(url: string): Promise<unknown> {
+    const existentes = await this.webhooks().catch(() => []);
+    const nosso = existentes.find((w) => w.url?.includes("/webhook/uazapi/"));
     return this.post("/webhook", {
+      ...(nosso?.id ? { id: nosso.id, action: "update" } : { action: "add" }),
       enabled: true,
       url,
       events: ["messages"],

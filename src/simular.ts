@@ -18,6 +18,7 @@ const escritorio: Escritorio = {
   uazapi_token: null,
   webhook_segredo: null,
   retomar_bot_horas: 12,
+  ativo: true,
   areas_atuacao: "direito trabalhista e previdenciário (INSS)",
   endereco: "Av. Paulista, 1000, sala 52, São Paulo",
   atende_online: true,
