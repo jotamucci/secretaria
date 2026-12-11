@@ -66,10 +66,12 @@ export interface EventoExterno {
   titulo: string;
   /** Marcado como "Disponível" no Google: não bloqueia a agenda da assistente. */
   livre: boolean;
+  /** Id da série, quando é uma ocorrência de evento recorrente. */
+  serie: string | null;
 }
 
 export function paraEventosExternos(
-  itens: Array<{ id?: string | null; status?: string | null; summary?: string | null; transparency?: string | null;
+  itens: Array<{ id?: string | null; recurringEventId?: string | null; status?: string | null; summary?: string | null; transparency?: string | null;
     start?: { dateTime?: string | null } | null; end?: { dateTime?: string | null } | null }>,
 ): EventoExterno[] {
   return itens
@@ -80,6 +82,7 @@ export function paraEventosExternos(
       fim: new Date(i.end!.dateTime!),
       titulo: i.summary?.trim() || "(sem título)",
       livre: i.transparency === "transparent",
+      serie: i.recurringEventId ?? null,
     }));
 }
 

@@ -63,9 +63,9 @@ describe("eventos do Google", () => {
       { id: "a", summary: "Audiência", start: { dateTime: "2026-12-15T13:00:00-03:00" }, end: { dateTime: "2026-12-15T14:00:00-03:00" } },
       { id: "b", summary: "Férias", start: {}, end: {} },
       { id: "c", status: "cancelled", start: { dateTime: "2026-12-15T15:00:00-03:00" }, end: { dateTime: "2026-12-15T16:00:00-03:00" } },
-      { id: "d", transparency: "transparent", start: { dateTime: "2026-12-16T09:00:00-03:00" }, end: { dateTime: "2026-12-16T10:00:00-03:00" } },
+      { id: "d", recurringEventId: "serie1", transparency: "transparent", start: { dateTime: "2026-12-16T09:00:00-03:00" }, end: { dateTime: "2026-12-16T10:00:00-03:00" } },
     ]);
-    expect(evs.map((e) => [e.id, e.titulo, e.livre])).toEqual([["a", "Audiência", false], ["d", "(sem título)", true]]);
+    expect(evs.map((e) => [e.id, e.titulo, e.livre, e.serie])).toEqual([["a", "Audiência", false, null], ["d", "(sem título)", true, "serie1"]]);
     expect(evs[0].inicio.toISOString()).toBe("2026-12-15T16:00:00.000Z");
   });
 });
@@ -90,7 +90,8 @@ d("consulta manual (com banco)", () => {
   const followups = async () => (await pool.query("SELECT tipo, status FROM followups ORDER BY tipo")).rows;
 
   beforeEach(async () => {
-    await pool.query("TRUNCATE followups, agendamentos, mensagens, contatos, escritorios RESTART IDENTITY CASCADE");
+    await pool.query("TRUNCATE google_eventos_ocultos, followups, agendamentos, mensagens, contatos, escritorios RESTART IDENTITY CASCADE");
+    await pool.query("DELETE FROM configuracoes WHERE chave = 'agenda_google'");
     const r = await pool.query(
       `INSERT INTO escritorios (nome, advogado_nome, areas_atuacao, endereco, horarios, google_calendar_id)
        VALUES ('Souza Advocacia', 'Dra. Ana', 'trabalhista', 'Rua A, 1', '{}', 'ana@example.com') RETURNING *`,
@@ -216,14 +217,74 @@ d("consulta manual (com banco)", () => {
       const consulta = (await pool.query("SELECT google_event_id, inicio, fim FROM agendamentos")).rows[0];
       const inicio = instanteDeDataHora(dia, "15:00", "-03:00");
       const { get } = await painel([
-        { id: consulta.google_event_id, inicio: consulta.inicio, fim: consulta.fim, titulo: "Consulta (presencial) - Maria Silva", livre: false },
-        { id: "aud", inicio, fim: new Date(inicio.getTime() + 3_600_000), titulo: "Audiência <TRT>", livre: false },
+        { id: consulta.google_event_id, inicio: consulta.inicio, fim: consulta.fim, titulo: "Consulta (presencial) - Maria Silva", livre: false, serie: null },
+        { id: "aud", inicio, fim: new Date(inicio.getTime() + 3_600_000), titulo: "Audiência <TRT>", livre: false, serie: null },
       ]);
       const html = (await get("/painel/agenda")).body;
       expect(html).toContain("Audiência &lt;TRT&gt;");
       expect(html).toContain("1 consulta · 1 só no Google");
       expect(html.match(/Consulta \(presencial\) - Maria Silva/g)).toBeNull(); // a consulta aparece pelo nome do cliente, não duplicada
       expect(html).toContain("Registrar como consulta");
+    });
+
+    describe("dispensar compromissos do Google", () => {
+      const ev = (id: string, hhmm: string, titulo: string, serie: string | null = null): EventoExterno => {
+        const inicio = instanteDeDataHora(dia, hhmm, "-03:00");
+        return { id, inicio, fim: new Date(inicio.getTime() + 3_600_000), titulo, livre: false, serie };
+      };
+      const eventos = [
+        ev("dentista", "08:00", "Dentista"),
+        ev("academia_1", "18:00", "Academia", "academia"),
+        ev("academia_2", "19:00", "Academia", "academia"),
+        ev("aud", "15:00", "Audiência TRT"),
+      ];
+
+      it("um evento, a série inteira, e desfazer", async () => {
+        const { post, get } = await painel(eventos);
+        let html = (await get("/painel/agenda")).body;
+        expect(html.match(/Ocultar todas as repetições/g)).toHaveLength(2); // só nos eventos recorrentes
+
+        const r = await post("/painel/agenda/google/ocultar", { escritorio_id: String(e.id), chave: "dentista" });
+        expect(decodeURIComponent(r.headers.location as string)).toMatch(/continua bloqueado/);
+        await post("/painel/agenda/google/ocultar", { escritorio_id: String(e.id), chave: "academia" });
+        html = (await get("/painel/agenda")).body;
+        expect(html).not.toContain("Dentista");
+        expect(html).not.toContain("Academia");
+        expect(html).toContain("Audiência TRT");
+        expect(html).toContain("3 dispensados não aparecem");
+
+        await post("/painel/agenda/google/restaurar", {});
+        html = (await get("/painel/agenda")).body;
+        expect(html).toContain("Dentista");
+        expect(html).toContain("Academia");
+      });
+
+      it("ocultar todos e mostrar de novo", async () => {
+        const { post, get } = await painel(eventos);
+        await post("/painel/agenda/google/exibir", { valor: "ocultar" });
+        let html = (await get("/painel/agenda")).body;
+        expect(html).not.toContain("Audiência TRT");
+        expect(html).toContain("Mostrar compromissos do Google");
+        await post("/painel/agenda/google/exibir", { valor: "mostrar" });
+        html = (await get("/painel/agenda")).body;
+        expect(html).toContain("Audiência TRT");
+      });
+
+      it("dispensado continua bloqueando o horário", async () => {
+        const { post } = await painel(eventos);
+        await post("/painel/agenda/google/ocultar", { escritorio_id: String(e.id), chave: "dentista" });
+        await post("/painel/agenda/google/exibir", { valor: "ocultar" });
+        // A assistente e o painel conferem a disponibilidade no Google, não na tela.
+        const dentista = eventos[0];
+        google.eventos.set("dentista", { inicio: dentista.inicio, fim: dentista.fim, titulo: "Dentista" });
+        await expect(marcarConsultaManual(deps(), e, lerFormularioConsulta(form({ hora: "08:00" }), e))).rejects.toThrow(/Horário ocupado/);
+      });
+
+      it("recusa escritório inexistente", async () => {
+        const { post } = await painel(eventos);
+        await post("/painel/agenda/google/ocultar", { escritorio_id: "999", chave: "x" });
+        expect((await pool.query("SELECT count(*)::int n FROM google_eventos_ocultos")).rows[0].n).toBe(0);
+      });
     });
   });
 });
