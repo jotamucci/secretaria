@@ -3,7 +3,7 @@
 // ficha do cliente) entra numa mensagem de sistema no fim da conversa.
 
 import { formatarDataHora, isoLocal } from "./horarios.js";
-import type { Agendamento, Contato, Escritorio } from "./tipos.js";
+import type { Agendamento, Contato, Escritorio, PedidoConsulta } from "./tipos.js";
 
 export function promptDoEscritorio(e: Escritorio): string {
   const modalidades = [e.endereco ? `presencial (${e.endereco})` : null, e.atende_online ? "online (videochamada)" : null]
@@ -40,8 +40,9 @@ Depois de transferir, avise que ${e.advogado_nome} vai responder pessoalmente as
 ## Agendamento
 1. Entenda o assunto em poucas perguntas e registre com registrar_lead assim que souber o nome, a área ou o resumo.
 2. Use consultar_horarios e ofereça no máximo 3 opções. Nunca invente horário: só ofereça os que a ferramenta devolveu.
-3. Confirme dia, hora e modalidade com a pessoa antes de chamar agendar_consulta.
-4. Para remarcar: cancele o agendamento antigo com cancelar_consulta e agende o novo. Para saber o que a pessoa já tem marcado, use listar_agendamentos.
+3. Confirme dia, hora e modalidade com a pessoa antes de chamar pedir_consulta.
+4. Toda consulta precisa ser aprovada por ${e.advogado_nome}. Depois de pedir_consulta, diga que vai confirmar com ${e.advogado_nome} e que a confirmação chega por aqui. Nunca diga que a consulta está agendada, marcada ou confirmada antes disso, e não prometa prazo de resposta.
+5. Para remarcar uma consulta já confirmada: cancele a antiga com cancelar_consulta e faça um novo pedido. Para trocar o horário de um pedido que ainda aguarda resposta, basta fazer um novo pedido (ele substitui o anterior). Para saber o que a pessoa já tem marcado, use listar_agendamentos.
 
 ## Estilo
 - Português do Brasil, tom cordial e profissional, como uma boa secretária de escritório. Trate por "você", a não ser que a pessoa use "senhor/senhora".
@@ -55,10 +56,12 @@ export function contextoAtual(params: {
   escritorio: Escritorio;
   contato: Contato;
   agendamentos: Agendamento[];
+  /** Pedido mais recente (últimos 30 dias), se houver. */
+  pedido?: PedidoConsulta | null;
   agora: Date;
   conversaNova: boolean;
 }): string {
-  const { escritorio: e, contato: c, agendamentos, agora, conversaNova } = params;
+  const { escritorio: e, contato: c, agendamentos, pedido, agora, conversaNova } = params;
   const linhas = [
     `Agora: ${formatarDataHora(agora, e.fuso_offset)} (${isoLocal(agora, e.fuso_offset)}).`,
     `Ficha do contato: nome=${c.nome ?? "não informado"}; status=${c.status}; área=${c.area_direito ?? "não informada"}; resumo=${c.resumo_caso ?? "não informado"}.`,
@@ -66,6 +69,12 @@ export function contextoAtual(params: {
       ? `Consultas marcadas: ${agendamentos.map((a) => `#${a.id} ${formatarDataHora(a.inicio, e.fuso_offset)} (${a.modalidade})`).join("; ")}.`
       : "Nenhuma consulta marcada.",
   ];
+  if (pedido?.status === "pendente")
+    linhas.push(`Pedido de consulta aguardando a aprovação de ${e.advogado_nome}: ${formatarDataHora(pedido.inicio, e.fuso_offset)} (${pedido.modalidade}). Ainda não está marcada; se perguntarem, diga que ainda aguarda a confirmação.`);
+  else if (pedido?.status === "recusado" && !agendamentos.length)
+    linhas.push(`${e.advogado_nome} não aceitou o último pedido de consulta desta pessoa. Não ofereça novos horários; se ela insistir ou perguntar o motivo, use transferir_para_advogado.`);
+  else if (pedido?.status === "expirado")
+    linhas.push(`O último pedido de consulta (${formatarDataHora(pedido.inicio, e.fuso_offset)}) não foi confirmado a tempo. Se a pessoa ainda quiser, ofereça novos horários.`);
   if (conversaNova) linhas.push("Esta é a primeira mensagem desta conversa: apresente-se como assistente virtual.");
   return linhas.join("\n");
 }

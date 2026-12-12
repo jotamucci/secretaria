@@ -6,6 +6,7 @@ import { Atendimento } from "./atendimento.js";
 import { AgendaBanco, AgendaCombinada, GoogleAgenda, lerCredencialGoogle } from "./calendario.js";
 import { Banco, criarPool } from "./db.js";
 import { deveRodarFollowups, processarFollowups } from "./followups.js";
+import { expirarPedidos } from "./pedidos.js";
 import { Push } from "./push.js";
 import type { Escritorio } from "./tipos.js";
 import { registrarPainel } from "./painel/rotas.js";
@@ -18,15 +19,14 @@ function exigir(nome: string): string {
 }
 
 const pool = criarPool(exigir("DATABASE_URL"));
-// Horário do próximo lembrete ao advogado (em memória). Permite à rota do agendador
-// rodar fora do intervalo normal só quando há lembrete vencido, sem consultar o banco à toa.
-let proximoLembreteAdvogado: number | null = null;
-const banco = new Banco(pool, {
-  aoProgramarLembreteAdvogado: (quando) => {
-    const t = new Date(quando).getTime();
-    if (proximoLembreteAdvogado == null || t < proximoLembreteAdvogado) proximoLembreteAdvogado = t;
-  },
-});
+// O que vence primeiro (em memória): lembrete ao advogado ou prazo de um pedido de consulta.
+// Permite à rota do agendador rodar fora do intervalo normal só quando há algo vencido, sem consultar o banco à toa.
+let proximoUrgente: number | null = null;
+const aoProgramar = (quando: Date) => {
+  const t = new Date(quando).getTime();
+  if (proximoUrgente == null || t < proximoUrgente) proximoUrgente = t;
+};
+const banco = new Banco(pool, { aoProgramarLembreteAdvogado: aoProgramar, aoCriarPedido: aoProgramar });
 // Lê ANTHROPIC_API_KEY. Chaves que não pertencem a um workspace exigem o ID do workspace no cabeçalho.
 const workspaceId = process.env.ANTHROPIC_WORKSPACE_ID?.trim();
 const anthropic = new Anthropic(workspaceId ? { defaultHeaders: { "anthropic-workspace-id": workspaceId } } : {});
@@ -55,6 +55,8 @@ const atendimento = new Atendimento({
   anthropic,
   canalPara,
   agendaPara,
+  push,
+  urlPublica,
 });
 
 const app = Fastify({ logger: { level: "info" }, bodyLimit: 5 * 1024 * 1024 });
@@ -82,8 +84,9 @@ async function rodarFollowups() {
   if (rodandoFollowups) return;
   rodandoFollowups = true;
   try {
+    await expirarPedidos({ banco, canalPara });
     await processarFollowups({ banco, canalPara, push, urlPublica });
-    proximoLembreteAdvogado = (await banco.proximoLembreteAdvogado())?.getTime() ?? null;
+    proximoUrgente = (await banco.proximoPrazoUrgente())?.getTime() ?? null;
   } catch (err) {
     app.log.error(err, "erro nos follow-ups");
   } finally {
@@ -107,7 +110,7 @@ app.get("/tarefas/followups", async (req, reply) => {
   if (!tokenValido(req)) return reply.code(401).send();
   const agora = Date.now();
   ultimaChamadaAgendador = agora;
-  if (!deveRodarFollowups(agora, ultimaRotaFollowups, intervaloRotaSeg * 1000, proximoLembreteAdvogado))
+  if (!deveRodarFollowups(agora, ultimaRotaFollowups, intervaloRotaSeg * 1000, proximoUrgente))
     return { ok: true, followups: "aguardando" };
   ultimaRotaFollowups = agora;
   await rodarFollowups();

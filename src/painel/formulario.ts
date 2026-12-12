@@ -37,6 +37,7 @@ export interface DadosEscritorio {
   lembrete_advogado_min: number;
   horarios: Horarios;
   instrucoes_extras: string | null;
+  msg_pedido_nao_confirmado: string | null;
   uazapi_url: string | null;
   uazapi_token?: string; // ausente = manter o atual
   google_calendar_id: string | null;
@@ -91,6 +92,11 @@ export function lerFormularioEscritorio(f: Record<string, unknown>): DadosEscrit
     lembrete_advogado_min: texto(f.lembrete_advogado_min) === "" ? 15 : inteiro(f.lembrete_advogado_min, "Lembrete ao advogado (min)", 0, 240),
     horarios,
     instrucoes_extras: opcional(f.instrucoes_extras),
+    msg_pedido_nao_confirmado: (() => {
+      const m = opcional(f.msg_pedido_nao_confirmado);
+      if (m && m.length > 1000) throw new Error("Mensagem de consulta não confirmada: use no máximo 1000 caracteres.");
+      return m;
+    })(),
     uazapi_url: url || null,
     ...(token ? { uazapi_token: token } : {}),
     google_calendar_id: opcional(f.google_calendar_id),

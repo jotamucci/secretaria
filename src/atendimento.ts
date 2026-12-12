@@ -4,6 +4,7 @@
 import type Anthropic from "@anthropic-ai/sdk";
 import { responder } from "./agente.js";
 import { HORAS, type Banco, type MensagemHistorico } from "./db.js";
+import type { Push } from "./push.js";
 import type { Agenda, Escritorio } from "./tipos.js";
 import { dividirEmMensagens, type Canal, type MensagemRecebida } from "./uazapi.js";
 
@@ -15,6 +16,10 @@ export interface Dependencias {
   anthropic: Anthropic;
   canalPara: (e: Escritorio) => Canal;
   agendaPara: (e: Escritorio) => Agenda;
+  /** Push para o painel instalado no celular (avisa o advogado dos pedidos de consulta). */
+  push?: Pick<Push, "enviarParaTodos"> | null;
+  /** Endereço público, para o link do painel no WhatsApp do advogado. */
+  urlPublica?: string;
 }
 
 /** Converte o histórico salvo no formato de mensagens da API. */
@@ -35,6 +40,20 @@ export async function alertarAdvogado(deps: Pick<Dependencias, "canalPara">, e: 
   } catch (err) {
     console.error("[alerta] falha ao avisar o advogado:", err);
   }
+}
+
+/** Pedido de consulta para aprovar: push em todos os aparelhos; sem nenhum, WhatsApp pessoal do advogado. */
+export async function avisarPedido(
+  deps: Pick<Dependencias, "canalPara" | "push" | "urlPublica">,
+  e: Escritorio,
+  aviso: { titulo: string; corpo: string; validadeSeg: number },
+) {
+  const url = "/painel/agenda";
+  const porPush = deps.push
+    ? await deps.push.enviarParaTodos({ titulo: aviso.titulo, corpo: aviso.corpo, url, tag: `pedido-${aviso.titulo}`, validadeSeg: aviso.validadeSeg }).catch(() => 0)
+    : 0;
+  if (porPush > 0) return;
+  await alertarAdvogado(deps, e, `${aviso.titulo}. ${aviso.corpo}${deps.urlPublica ? `\n${deps.urlPublica}${url}` : ""}`);
 }
 
 export class Atendimento {
@@ -130,7 +149,10 @@ export class Atendimento {
       agora,
       agenda: this.deps.agendaPara(escritorio),
       repo: banco,
-      efeitos: { alertarAdvogado: (t) => alertarAdvogado(this.deps, escritorio, t) },
+      efeitos: {
+        alertarAdvogado: (t) => alertarAdvogado(this.deps, escritorio, t),
+        avisarPedido: (a) => avisarPedido(this.deps, escritorio, a),
+      },
     });
 
     // Se o advogado escreveu enquanto a resposta era gerada, ela é descartada.
@@ -145,7 +167,9 @@ export class Atendimento {
 
     // Lead que ainda não agendou: um retorno no dia seguinte.
     const atualizado = await banco.contato(contatoId);
-    if (!transferido && !atualizado.opt_out && (atualizado.status === "novo" || atualizado.status === "qualificado")) {
+    // Quem já pediu consulta (aguardando o advogado) não recebe cobrança de retorno.
+    if (!transferido && !atualizado.opt_out && (atualizado.status === "novo" || atualizado.status === "qualificado")
+      && (await banco.ultimoPedido(contatoId))?.status !== "pendente") {
       await banco.agendarRetornoLead(escritorio.id, contatoId, new Date(Date.now() + 22 * HORAS));
     }
   }

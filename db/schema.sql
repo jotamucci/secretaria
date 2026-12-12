@@ -138,3 +138,29 @@ CREATE TABLE IF NOT EXISTS google_eventos_ocultos (
 );
 -- A preferência "ocultar todos os compromissos do Google" saiu do painel.
 DELETE FROM configuracoes WHERE chave = 'agenda_google';
+
+-- ---------------------------------------------------------------------------
+-- v4: consulta pedida pela assistente só vale depois que o advogado aprova
+-- ---------------------------------------------------------------------------
+-- Pedido de consulta feito pelo WhatsApp. NÃO reserva o horário: só vira consulta
+-- (agendamentos) quando o advogado aprova no painel, e aí o horário é conferido de novo.
+CREATE TABLE IF NOT EXISTS pedidos_consulta (
+  id                  SERIAL PRIMARY KEY,
+  escritorio_id       INTEGER NOT NULL REFERENCES escritorios(id),
+  contato_id          INTEGER NOT NULL REFERENCES contatos(id),
+  inicio              TIMESTAMPTZ NOT NULL,
+  fim                 TIMESTAMPTZ NOT NULL,
+  modalidade          TEXT NOT NULL CHECK (modalidade IN ('presencial','online')),
+  nome_cliente        TEXT NOT NULL,
+  status              TEXT NOT NULL DEFAULT 'pendente'
+                      CHECK (status IN ('pendente','aprovado','recusado','expirado','cancelado')),
+  expira_em           TIMESTAMPTZ NOT NULL,     -- prazo do advogado (contado só no expediente)
+  agendamento_id      INTEGER REFERENCES agendamentos(id),
+  criado_em           TIMESTAMPTZ NOT NULL DEFAULT now(),
+  decidido_em         TIMESTAMPTZ
+);
+CREATE INDEX IF NOT EXISTS pedidos_consulta_pendentes_idx ON pedidos_consulta (expira_em) WHERE status = 'pendente';
+-- Um pedido em aberto por cliente: um pedido novo substitui o anterior.
+CREATE UNIQUE INDEX IF NOT EXISTS pedidos_consulta_um_pendente ON pedidos_consulta (contato_id) WHERE status = 'pendente';
+-- Mensagem ao cliente quando o advogado recusa ou não responde a tempo (vazio = texto padrão).
+ALTER TABLE escritorios ADD COLUMN IF NOT EXISTS msg_pedido_nao_confirmado TEXT;

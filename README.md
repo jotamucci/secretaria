@@ -1,6 +1,6 @@
 # Data Vênia: secretária jurídica no WhatsApp (MVP)
 
-Assistente virtual para escritórios de advocacia. Ela atende no WhatsApp, entende o assunto, agenda a consulta e faz o follow-up de lembretes e de leads que sumiram. Quando o caso é urgente ou foge do script, passa a conversa para o advogado.
+Assistente virtual para escritórios de advocacia. Ela atende no WhatsApp, entende o assunto, pede a consulta para o advogado aprovar e faz o follow-up de lembretes e de leads que sumiram. Quando o caso é urgente ou foge do script, passa a conversa para o advogado.
 
 O WhatsApp é conectado pela **Uazapi**, uma API não oficial. O número continua no celular do escritório: quando o advogado responde por lá, a assistente para de responder naquela conversa e só volta depois de `retomar_bot_horas` (padrão: 12h) sem mensagens dele.
 
@@ -12,7 +12,7 @@ O WhatsApp é conectado pela **Uazapi**, uma API não oficial. O número continu
 |---|---|---|
 | WhatsApp (Uazapi) | `src/server.ts`, `src/uazapi.ts` | Recebe mensagens por webhook (URL secreta por escritório) e ignora reenvios, grupos e ecos |
 | Atendimento | `src/atendimento.ts` | Junta mensagens em sequência, trata SAIR (opt-out), áudio, conversa pausada e advogado respondendo pelo celular |
-| Agente (Claude) | `src/agente.ts`, `src/prompt.ts` | Conversa e usa 6 ferramentas: registrar lead, consultar horários, agendar, listar, cancelar, transferir |
+| Agente (Claude) | `src/agente.ts`, `src/prompt.ts` | Conversa e usa 7 ferramentas: registrar lead, consultar horários, pedir consulta, cancelar pedido, listar, cancelar, transferir |
 | Agenda | `src/calendario.ts`, `src/horarios.ts` | Google Calendar (ou só o banco), expediente, antecedência mínima, sem horários inventados |
 | Follow-up | `src/followups.ts` | Lembrete 24h antes, mensagem pós-consulta, até 2 retornos para lead que não respondeu, lembrete ao advogado minutos antes da consulta |
 | Push | `src/push.ts`, `src/painel/pwa.ts` | Painel instalável na tela inicial (PWA) e notificações push para o lembrete ao advogado |
@@ -57,7 +57,7 @@ As tabelas são criadas automaticamente a cada inicialização.
    - O endereço fica no formato `secretaria-xxxx.onrender.com`.
 3. **Manter acordado:** o plano grátis do Render "dorme" depois de 15 minutos sem acesso, e acordar leva cerca de 1 minuto. Em cron-job.org, crie uma tarefa a cada 10 minutos chamando
    `https://SEU-ENDERECO/tarefas/followups?token=SEU_ADMIN_TOKEN`.
-   Isso mantém o servidor acordado e dispara os lembretes e follow-ups. O banco só é consultado no máximo a cada 25 minutos (`FOLLOWUP_ROTA_INTERVALO_SEG`), porque o Neon grátis tem 100 horas de processamento por mês e só economiza quando hiberna (após 5 minutos parado). Os lembretes podem sair até ~30 minutos depois do horário previsto. A exceção é o lembrete ao advogado: quando um deles vence, a próxima chamada do agendador consulta o banco na hora. Para esse lembrete chegar a tempo, prefira a tarefa **a cada 5 minutos** (com 10 minutos, um lembrete de 15 minutos pode chegar com só 5 de folga).
+   Isso mantém o servidor acordado e dispara os lembretes e follow-ups. O banco só é consultado no máximo a cada 25 minutos (`FOLLOWUP_ROTA_INTERVALO_SEG`), porque o Neon grátis tem 100 horas de processamento por mês e só economiza quando hiberna (após 5 minutos parado). Os lembretes podem sair até ~30 minutos depois do horário previsto. A exceção é o lembrete ao advogado e o prazo de aprovação de um pedido de consulta: quando um deles vence, a próxima chamada do agendador consulta o banco na hora. Para esse lembrete chegar a tempo, prefira a tarefa **a cada 5 minutos** (com 10 minutos, um lembrete de 15 minutos pode chegar com só 5 de folga).
 
 Não use isso com clientes pagantes: o plano grátis não tem garantia nem backup.
 
@@ -95,7 +95,15 @@ O nome exibido no painel ("Data Vênia") fica numa única constante: `MARCA`, em
 - **Início:** checklist do que está funcionando (banco, Claude, agendador, WhatsApp de cada escritório).
 - **Escritórios:** cadastro e edição (horários, áreas, dados da Uazapi) e o botão **Conectar WhatsApp**.
 - **Conversas / Leads:** histórico de cada contato, ficha, pausar e retomar a assistente.
-- **Agenda:** consultas, marcar comparecimento ou falta, e as mensagens programadas.
+- **Agenda:** pedidos aguardando aprovação, consultas, marcar comparecimento ou falta, e as mensagens programadas.
+
+### Aprovação das consultas
+
+A assistente não marca consulta sozinha. Quando o cliente escolhe um horário, ela registra um **pedido**, diz ao cliente que vai confirmar com o advogado, e o advogado recebe uma notificação (push no painel instalado; sem push, WhatsApp pessoal). Na Agenda, **Aprovar** confere de novo o horário (Google + consultas do sistema), cria a consulta e os lembretes e confirma ao cliente pelo WhatsApp. **Recusar** manda ao cliente a mensagem configurada no cadastro do escritório.
+
+- O pedido **não reserva** o horário: outro cliente pode pedir o mesmo. Se ele for ocupado antes da aprovação, o painel não deixa aprovar.
+- O prazo é de **30 minutos contados só no expediente** do escritório (pedido às 22h espera até a manhã seguinte) e termina sempre 30 minutos antes da consulta. Sem resposta no prazo, o pedido expira e o cliente recebe a mesma mensagem da recusa.
+- Consultas marcadas pelo próprio painel não passam por aprovação.
 
 Por enquanto há um único acesso (o seu). Antes de dar acesso aos advogados, é preciso separar usuários por escritório.
 
