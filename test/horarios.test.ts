@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { calcularHorariosLivres, formatarDataHora, isoLocal } from "../src/horarios.js";
+import { calcularHorariosLivres, formatarDataHora, isoLocal, prazoAprovacao } from "../src/horarios.js";
 
 const escritorio = {
   horarios: { "2": [["09:00", "12:00"]] as Array<[string, string]> }, // só terça de manhã
@@ -45,5 +45,30 @@ describe("calcularHorariosLivres", () => {
 describe("formatarDataHora", () => {
   it("formata em português no fuso do escritório", () => {
     expect(formatarDataHora(new Date("2026-12-15T17:00:00Z"), "-03:00")).toBe("terça-feira, 15/12 às 14:00");
+  });
+});
+
+describe("prazoAprovacao (30 min contados só no expediente)", () => {
+  const esc = { horarios: { "1": [["09:00", "12:00"], ["14:00", "18:00"]], "2": [["09:00", "18:00"]] } as any, fuso_offset: "-03:00" };
+  const longe = new Date("2026-12-22T15:00:00-03:00");
+  const iso = (d: Date) => isoLocal(d, "-03:00");
+  const prazo = (agora: string, inicio = longe) => iso(prazoAprovacao({ escritorio: esc, agora: new Date(agora), inicio }));
+
+  it("no expediente: 30 min corridos", () => {
+    expect(prazo("2026-12-14T10:00:00-03:00")).toBe("2026-12-14T10:30:00-03:00");
+  });
+  it("atravessa o intervalo do almoço", () => {
+    expect(prazo("2026-12-14T11:50:00-03:00")).toBe("2026-12-14T14:20:00-03:00");
+  });
+  it("pedido à noite espera a manhã seguinte", () => {
+    expect(prazo("2026-12-14T22:00:00-03:00")).toBe("2026-12-15T09:30:00-03:00");
+  });
+  it("fim de semana (sem expediente) pula para o próximo dia útil", () => {
+    expect(prazo("2026-12-19T10:00:00-03:00")).toBe("2026-12-21T09:30:00-03:00"); // sábado -> segunda
+  });
+  it("nunca passa de 30 min antes da consulta, mas dá ao menos 15 min", () => {
+    expect(prazo("2026-12-14T22:00:00-03:00", new Date("2026-12-15T09:00:00-03:00"))).toBe("2026-12-15T08:30:00-03:00");
+    expect(prazo("2026-12-14T10:00:00-03:00", new Date("2026-12-14T10:40:00-03:00"))).toBe("2026-12-14T10:15:00-03:00");
+    expect(prazo("2026-12-14T10:00:00-03:00", new Date("2026-12-14T10:10:00-03:00"))).toBe("2026-12-14T10:10:00-03:00");
   });
 });

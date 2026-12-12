@@ -8,6 +8,7 @@ import type { Banco, Pool } from "../db.js";
 import { offsetEmMinutos } from "../horarios.js";
 import { AgendaBanco, type EventoExterno } from "../calendario.js";
 import { lerFormularioConsulta, lerFormularioContato, marcarConsultaManual, salvarContatoManual } from "../consulta-manual.js";
+import { aprovarPedido, encerrarPedido, MSG_NAO_CONFIRMADO_PADRAO } from "../pedidos.js";
 import type { Agenda, Escritorio } from "../tipos.js";
 import type { Uazapi } from "../uazapi.js";
 import { DIAS_SEMANA, horariosParaTexto, lerFormularioEscritorio } from "./formulario.js";
@@ -380,6 +381,7 @@ ${fichas || vazio(dica, "leads")}${todos.length > MAX ? `<div class="suave" styl
     const off = offsetDe(c);
     const msgs = (await d.pool.query("SELECT autor, texto, criado_em FROM mensagens WHERE contato_id = $1 ORDER BY criado_em, id LIMIT 500", [id])).rows;
     const ags = (await d.pool.query("SELECT * FROM agendamentos WHERE contato_id = $1 ORDER BY inicio DESC LIMIT 20", [id])).rows;
+    const pedidoAberto = (await d.pool.query("SELECT * FROM pedidos_consulta WHERE contato_id = $1 AND status = 'pendente'", [id])).rows[0];
     const nomes: Record<string, string> = { cliente: "Cliente", bot: "Assistente", humano: "Advogado", sistema: "Sistema" };
     const bolhas = msgs.length
       ? msgs
@@ -415,7 +417,9 @@ ${fichas || vazio(dica, "leads")}${todos.length > MAX ? `<div class="suave" styl
         <p class="suave">${c.opt_out ? "Pediu para não receber mensagens de acompanhamento." : ""}</p>
         <div class="acoes"><button>Salvar ficha</button></div>
       </form></div>
-    <div class="cartao"><h2 style="margin-top:0;display:flex;justify-content:space-between;align-items:center;gap:8px">Consultas <a class="botao secundario pequeno" href="/painel/agenda/nova?contato=${c.id}&escritorio=${c.escritorio_id}">Marcar consulta</a></h2>${ags.length
+    <div class="cartao"><h2 style="margin-top:0;display:flex;justify-content:space-between;align-items:center;gap:8px">Consultas <a class="botao secundario pequeno" href="/painel/agenda/nova?contato=${c.id}&escritorio=${c.escritorio_id}">Marcar consulta</a></h2>${pedidoAberto
+      ? `<p style="display:flex;justify-content:space-between;gap:8px;margin:8px 0">${dataHora(pedidoAberto.inicio, off)} · ${pedidoAberto.modalidade === "online" ? "Online" : "Presencial"} <a class="selo alerta" href="/painel/agenda">Aguardando aprovação</a></p>`
+      : ""}${ags.length || pedidoAberto
       ? ags.map((a) => `<p style="display:flex;justify-content:space-between;gap:8px;margin:8px 0">${dataHora(a.inicio, off)} · ${a.modalidade === "online" ? "Online" : "Presencial"} ${seloConsulta(a.status)}</p>`).join("")
       : `<p class="suave">Nenhuma.</p>`}</div>
   </div>
@@ -451,6 +455,10 @@ ${fichas || vazio(dica, "leads")}${todos.length > MAX ? `<div class="suave" styl
       SELECT a.*, c.nome, c.wa_id, c.id AS contato_id, c.area_direito, e.nome AS escritorio, e.fuso_offset, e.endereco
       FROM agendamentos a JOIN contatos c ON c.id = a.contato_id JOIN escritorios e ON e.id = a.escritorio_id
       WHERE a.inicio > now() - interval '7 days' AND a.status <> 'cancelado' ORDER BY a.inicio LIMIT 300`)).rows;
+    const pedidos = (await d.pool.query(`
+      SELECT p.*, c.nome, c.wa_id, c.area_direito, c.resumo_caso, e.nome AS escritorio, e.fuso_offset
+      FROM pedidos_consulta p JOIN contatos c ON c.id = p.contato_id JOIN escritorios e ON e.id = p.escritorio_id
+      WHERE p.status = 'pendente' ORDER BY p.expira_em LIMIT 100`)).rows;
     const fus = (await d.pool.query(`
       SELECT f.*, c.nome, c.wa_id, e.fuso_offset FROM followups f JOIN contatos c ON c.id = f.contato_id JOIN escritorios e ON e.id = f.escritorio_id
       WHERE f.status = 'pendente' ORDER BY f.executar_em LIMIT 100`)).rows;
@@ -546,7 +554,22 @@ ${fichas || vazio(dica, "leads")}${todos.length > MAX ? `<div class="suave" styl
       return `<div class="dia-agenda"><h3>${rotulo === "Hoje" ? '<span class="hoje">Hoje</span>' : h(rotulo)}<span style="font-weight:500;text-transform:none;letter-spacing:0">· ${contagem}</span></h3>${itens.map((a) => cartao(a)).join("")}</div>`;
     };
 
+    const cartaoPedido = (p: any) => {
+      const off = offsetDe(p);
+      const minutos = Math.round((new Date(p.fim).getTime() - new Date(p.inicio).getTime()) / 60_000);
+      return `<div class="consulta">
+  <div class="hora">${hora(p.inicio, off)}<small>${h(rotuloDia(chaveDia(p.inicio, off), agora))}</small></div>
+  <div class="corpo"><a href="/painel/conversas/${p.contato_id}" class="pessoa" style="color:var(--texto)">${avatar(p.nome ?? p.nome_cliente, p.contato_id)}<div><strong>${h(p.nome ?? p.nome_cliente)}</strong>${p.area_direito ? ` <span class="suave">· ${h(p.area_direito)}</span>` : ""}</div></a>
+    <div class="detalhes"><span>${p.modalidade === "online" ? `${icone("video", 15)}Online` : `${icone("local", 15)}Presencial`}</span><span>${minutos} min</span><span>+${h(p.wa_id)}</span><span>${h(p.escritorio)}</span><span>Expira ${h(rotuloDia(chaveDia(p.expira_em, off), agora).toLowerCase())} às ${hora(p.expira_em, off)}</span></div>
+    ${p.resumo_caso ? `<div class="suave" style="margin-top:4px">${h(p.resumo_caso)}</div>` : ""}</div>
+  <div style="display:flex;flex-wrap:wrap;gap:6px;justify-content:flex-end">
+    <form method="post" action="/painel/pedidos/${p.id}/aprovar"><button class="pequeno">Aprovar</button></form>
+    <form method="post" action="/painel/pedidos/${p.id}/recusar" onsubmit="return confirm('Recusar este pedido? O cliente recebe a mensagem padrão do escritório.')"><button class="secundario pequeno">Recusar</button></form>
+  </div></div>`;
+    };
+
     const colunaPrincipal = `
+${pedidos.length ? `<div class="dia-agenda"><h3 style="color:var(--alerta)">Aguardando sua aprovação · ${pedidos.length}</h3>${pedidos.map(cartaoPedido).join("")}</div>` : ""}
 ${pendentes.length ? `<div class="dia-agenda"><h3 style="color:var(--alerta)">Registrar comparecimento · ${pendentes.length}</h3>${pendentes.map((a) => cartao(a, true)).join("")}</div>` : ""}
 ${futuras.length ? futuras.map((g) => blocoDia(g)).join("") : `<div class="cartao">${vazio("Nenhuma consulta marcada daqui para frente.", "agenda")}</div>`}
 ${passadas.some(([, l]) => l.some((a) => a.status !== "agendado")) ? `<h2 style="margin-top:28px">Últimos 7 dias</h2>${passadas.map((g) => blocoDia(g, (a) => a.status !== "agendado")).join("")}` : ""}`;
@@ -571,7 +594,7 @@ ${passadas.some(([, l]) => l.some((a) => a.status !== "agendado")) ? `<h2 style=
       titulo: "Agenda",
       ativo: "agenda",
       aviso: avisoDe(req),
-      corpo: `${topo("Agenda", "Consultas marcadas pela assistente ou pelo painel, e compromissos do Google Agenda. Depois do horário, registre se o cliente compareceu.", `<a class="botao" href="/painel/agenda/nova">${icone("mais", 16)}Nova consulta</a>`)}
+      corpo: `${topo("Agenda", "Pedidos da assistente para você aprovar, consultas marcadas e compromissos do Google Agenda. Depois do horário, registre se o cliente compareceu.", `<a class="botao" href="/painel/agenda/nova">${icone("mais", 16)}Nova consulta</a>`)}
 ${desfazer}
 ${falhasGoogle.length ? `<div class="cartao"><span class="selo alerta">Google Agenda</span> Não consegui ler os compromissos do Google (${falhasGoogle.join("; ")}). A lista abaixo mostra só as consultas do sistema.</div>` : ""}
 <div class="agenda"><div>${colunaPrincipal}</div>
@@ -585,6 +608,31 @@ ${falhasGoogle.length ? `<div class="cartao"><span class="selo alerta">Google Ag
 
   // ---------------- Cliente e consulta manuais ----------------
   const agendaDe = (e: Escritorio): Agenda => d.agendaPara?.(e) ?? new AgendaBanco(d.pool, e.id);
+
+  // ---------------- Pedidos de consulta da assistente ----------------
+  const escritorioDoPedido = async (id: number): Promise<Escritorio | null> =>
+    (await d.pool.query("SELECT e.* FROM escritorios e JOIN pedidos_consulta p ON p.escritorio_id = e.id WHERE p.id = $1", [id])).rows[0] ?? null;
+
+  app.post("/painel/pedidos/:id/aprovar", async (req, rep) => {
+    const e = await escritorioDoPedido(idParam(req));
+    if (!e) return redirecionar(rep, "/painel/agenda", "Pedido não encontrado.", true);
+    try {
+      const r = await aprovarPedido(
+        { banco: d.banco, canal: d.canalPara(e), agenda: agendaDe(e), agendaSistema: new AgendaBanco(d.pool, e.id) }, e, idParam(req),
+      );
+      return redirecionar(rep, "/painel/agenda", r.avisos.length ? `${r.resumo} Atenção: ${r.avisos.join("; ")}.` : `${r.resumo} O cliente foi avisado.`, r.avisos.length > 0);
+    } catch (err) {
+      return redirecionar(rep, "/painel/agenda", (err as Error).message, true);
+    }
+  });
+
+  app.post("/painel/pedidos/:id/recusar", async (req, rep) => {
+    const e = await escritorioDoPedido(idParam(req));
+    if (!e) return redirecionar(rep, "/painel/agenda", "Pedido não encontrado.", true);
+    const r = await encerrarPedido({ banco: d.banco, canal: d.canalPara(e) }, e, idParam(req), "recusado");
+    if (!r) return redirecionar(rep, "/painel/agenda", "Esse pedido já não estava aguardando aprovação.", true);
+    return redirecionar(rep, "/painel/agenda", r.aviso ? `Pedido recusado, mas ${r.aviso}. Avise o cliente.` : "Pedido recusado. O cliente recebeu a mensagem padrão.", !!r.aviso);
+  });
 
   async function formularioConsulta(v: Record<string, string>, aviso: { texto: string; erro?: boolean } | null) {
     const escritorios: Escritorio[] = (await d.pool.query("SELECT * FROM escritorios ORDER BY id")).rows;
@@ -865,6 +913,9 @@ ${secao(3, "Horários", "Quando a assistente pode marcar consultas. Use <b>09:00
 ${secao(4, "Assistente", "Regras específicas deste escritório e quando ela volta a responder.", `
 <label>Instruções específicas (opcional)</label>
 <textarea name="instrucoes_extras" placeholder="Ex.: A primeira consulta é gratuita. Não atendemos aos sábados em dezembro.">${v(e?.instrucoes_extras)}</textarea>
+<label>Mensagem quando a consulta não é confirmada</label>
+<textarea name="msg_pedido_nao_confirmado" placeholder="${v(MSG_NAO_CONFIRMADO_PADRAO)}">${v(e?.msg_pedido_nao_confirmado)}</textarea>
+<div class="ajuda">Toda consulta pedida pelo WhatsApp espera a sua aprovação na Agenda (30 minutos de expediente). Se você recusar ou não responder a tempo, o cliente recebe esta mensagem. Pode usar {nome}, {data} e {advogado}. Em branco, vale o texto de exemplo.</div>
 <label>Retomar a assistente depois que o advogado parar de responder (horas)</label><input name="retomar_bot_horas" type="number" min="1" value="${v(e?.retomar_bot_horas ?? 12)}" style="max-width:200px">
 <label class="caixa"><input type="checkbox" name="ativo" ${e?.ativo !== false ? "checked" : ""}>Escritório ativo (a assistente responde)</label>`)}
 ${secao(5, "WhatsApp", "Dados da instância na Uazapi.", `
@@ -891,11 +942,12 @@ ${secao(5, "WhatsApp", "Dados da instância na Uazapi.", `
     const r = await d.pool.query(
       `INSERT INTO escritorios (nome, advogado_nome, advogado_whatsapp, areas_atuacao, endereco, atende_online, duracao_consulta_min,
          antecedencia_min_horas, horarios, instrucoes_extras, uazapi_url, uazapi_token, google_calendar_id, retomar_bot_horas, ativo, webhook_segredo,
-         lembrete_advogado_min)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id`,
+         lembrete_advogado_min, msg_pedido_nao_confirmado)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id`,
       [dados.nome, dados.advogado_nome, dados.advogado_whatsapp, dados.areas_atuacao, dados.endereco, dados.atende_online, dados.duracao_consulta_min,
        dados.antecedencia_min_horas, JSON.stringify(dados.horarios), dados.instrucoes_extras, dados.uazapi_url, dados.uazapi_token ?? null,
-       dados.google_calendar_id, dados.retomar_bot_horas, dados.ativo, randomBytes(24).toString("hex"), dados.lembrete_advogado_min],
+       dados.google_calendar_id, dados.retomar_bot_horas, dados.ativo, randomBytes(24).toString("hex"), dados.lembrete_advogado_min,
+       dados.msg_pedido_nao_confirmado],
     );
     return redirecionar(rep, `/painel/escritorios/${r.rows[0].id}`, "Escritório cadastrado. Agora clique em Conectar WhatsApp.");
   });
@@ -941,12 +993,12 @@ ${formularioEscritorio(e, `/painel/escritorios/${e.id}`)}`,
       `UPDATE escritorios SET nome=$2, advogado_nome=$3, advogado_whatsapp=$4, areas_atuacao=$5, endereco=$6, atende_online=$7,
          duracao_consulta_min=$8, antecedencia_min_horas=$9, horarios=$10, instrucoes_extras=$11, uazapi_url=$12,
          uazapi_token=COALESCE($13, uazapi_token), google_calendar_id=$14, retomar_bot_horas=$15, ativo=$16,
-         webhook_segredo=COALESCE(webhook_segredo, $17), lembrete_advogado_min=$18
+         webhook_segredo=COALESCE(webhook_segredo, $17), lembrete_advogado_min=$18, msg_pedido_nao_confirmado=$19
        WHERE id=$1`,
       [id, dados.nome, dados.advogado_nome, dados.advogado_whatsapp, dados.areas_atuacao, dados.endereco, dados.atende_online,
        dados.duracao_consulta_min, dados.antecedencia_min_horas, JSON.stringify(dados.horarios), dados.instrucoes_extras, dados.uazapi_url,
        dados.uazapi_token ?? null, dados.google_calendar_id, dados.retomar_bot_horas, dados.ativo, randomBytes(24).toString("hex"),
-       dados.lembrete_advogado_min],
+       dados.lembrete_advogado_min, dados.msg_pedido_nao_confirmado],
     );
     await d.banco.reprogramarLembretesAdvogado(id); // a antecedência pode ter mudado
     return redirecionar(rep, `/painel/escritorios/${id}`, "Alterações salvas.");
@@ -991,6 +1043,7 @@ function formParaEscritorio(f: Record<string, string>): Partial<Escritorio> & { 
     antecedencia_min_horas: Number(f.antecedencia_min_horas) || 2, instrucoes_extras: f.instrucoes_extras,
     lembrete_advogado_min: f.lembrete_advogado_min === "" || f.lembrete_advogado_min == null ? 15 : Number(f.lembrete_advogado_min),
     uazapi_url: f.uazapi_url, google_calendar_id: f.google_calendar_id, retomar_bot_horas: Number(f.retomar_bot_horas) || 12,
+    msg_pedido_nao_confirmado: f.msg_pedido_nao_confirmado,
     ativo: f.ativo === "on",
   };
 }

@@ -107,3 +107,38 @@ export function instanteDeDataHora(yyyyMmDd: string, hhmm: string, offset: strin
   if (local(r, offsetEmMinutos(offset)).dia !== dia) throw new Error("Data inválida.");
   return r;
 }
+
+/**
+ * Prazo para o advogado aprovar um pedido de consulta: `minutos` contados só dentro do
+ * expediente do escritório (pedido às 22h espera até a manhã seguinte). Nunca passa de
+ * 30 min antes da consulta, para o cliente não ficar sem resposta até a hora marcada,
+ * e dá pelo menos 15 min (ou até o início, se for antes).
+ */
+export function prazoAprovacao(params: {
+  escritorio: Pick<Escritorio, "horarios" | "fuso_offset">;
+  agora: Date;
+  inicio: Date;
+  minutos?: number;
+}): Date {
+  const { escritorio, agora, inicio } = params;
+  const off = offsetEmMinutos(escritorio.fuso_offset);
+  let restanteMs = (params.minutos ?? 30) * 60_000;
+  const base = local(agora, off);
+  let prazo: Date | null = null;
+  for (let i = 0; i < 15 && !prazo; i++) {
+    const ref = local(new Date(Date.UTC(base.ano, base.mes, base.dia + i, 12) - off * 60_000), off);
+    for (const [ini, fim] of escritorio.horarios[String(ref.semana)] ?? []) {
+      const a = Math.max(instanteLocal(ref.ano, ref.mes, ref.dia, ini, off).getTime(), agora.getTime());
+      const b = instanteLocal(ref.ano, ref.mes, ref.dia, fim, off).getTime();
+      if (a >= b) continue;
+      if (restanteMs <= b - a) {
+        prazo = new Date(a + restanteMs);
+        break;
+      }
+      restanteMs -= b - a;
+    }
+  }
+  const limite = inicio.getTime() - 30 * 60_000;
+  const piso = Math.min(agora.getTime() + 15 * 60_000, inicio.getTime());
+  return new Date(Math.max(Math.min(prazo?.getTime() ?? limite, limite), piso));
+}

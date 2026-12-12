@@ -7,6 +7,7 @@ import { AgendaBanco, AgendaCombinada, AgendaMemoria } from "../src/calendario.j
 import type { Agenda } from "../src/tipos.js";
 import { Banco, criarPool } from "../src/db.js";
 import { processarFollowups } from "../src/followups.js";
+import { aprovarPedido } from "../src/pedidos.js";
 import type { Escritorio } from "../src/tipos.js";
 import type { MensagemRecebida } from "../src/uazapi.js";
 
@@ -63,6 +64,13 @@ d("fluxo completo", () => {
   });
   afterAll(() => pool?.end());
 
+  /** Aprova no painel o pedido em aberto (o único, nos testes). */
+  async function aprovar(wa: CanalFalso, google?: Agenda) {
+    const id = (await pool.query("SELECT id FROM pedidos_consulta WHERE status = 'pendente'")).rows[0].id;
+    const sistema = new AgendaBanco(pool, escritorioId);
+    return aprovarPedido({ banco, canal: wa, agenda: google ? new AgendaCombinada(google, sistema) : sistema, agendaSistema: sistema }, escritorio, id);
+  }
+
   function montar(client: any, google?: Agenda) {
     const wa = new CanalFalso();
     const agendaPara = (e: Escritorio) => (google ? new AgendaCombinada(google, new AgendaBanco(pool, e.id)) : new AgendaBanco(pool, e.id));
@@ -96,11 +104,10 @@ d("fluxo completo", () => {
     expect(wa.enviados).toHaveLength(1);
   });
 
-  it("agenda só em horário realmente livre e cria lembrete e pós-consulta", async () => {
-    let horario = "";
+  it("pede só horário realmente livre; consulta e lembretes só nascem na aprovação", async () => {
     const { client, resultados } = claudeFalso(() => [
       { ferramenta: "consultar_horarios", args: { dias: 3 } },
-      { ferramenta: "agendar_consulta", args: { inicio: "2020-01-01T10:00:00-03:00", modalidade: "presencial", nome_cliente: "Maria" } },
+      { ferramenta: "pedir_consulta", args: { inicio: "2020-01-01T10:00:00-03:00", modalidade: "presencial", nome_cliente: "Maria" } },
     ]);
     const { at } = montar(client);
     await at.receber(escritorio, msg("quero marcar"));
@@ -108,27 +115,47 @@ d("fluxo completo", () => {
     expect(resultados[1]).toMatch(/não está mais disponível/); // horário inventado é recusado
 
     // Agora com um horário devolvido pela própria ferramenta
-    horario = resultados[0].split("\n")[1].split(" = ")[0];
-    const fake2 = claudeFalso(() => [{ ferramenta: "agendar_consulta", args: { inicio: horario, modalidade: "presencial", nome_cliente: "Maria Silva" } }]);
-    const { at: at2 } = montar(fake2.client);
+    const horario = resultados[0].split("\n")[1].split(" = ")[0];
+    const fake2 = claudeFalso(() => [{ ferramenta: "pedir_consulta", args: { inicio: horario, modalidade: "presencial", nome_cliente: "Maria Silva" } }]);
+    const { wa, at: at2 } = montar(fake2.client);
     await at2.receber(escritorio, msg("pode ser esse"));
     await at2.ocioso();
-    expect(fake2.resultados[0]).toMatch(/^Agendado/);
+    expect(fake2.resultados[0]).toMatch(/^Pedido #\d+ enviado .*AINDA NÃO está marcada/);
+    // Pendente: nada reservado, sem lembretes e sem cobrança de retorno.
+    expect((await pool.query("SELECT count(*)::int n FROM agendamentos")).rows[0].n).toBe(0);
+    expect((await pool.query("SELECT tipo, status FROM followups")).rows).toEqual([{ tipo: "lead_sem_resposta", status: "cancelado" }]);
+    expect((await pool.query("SELECT status FROM contatos")).rows[0].status).toBe("qualificado");
+    // Avisou o advogado na hora (sem push: WhatsApp pessoal).
+    expect(wa.enviados.some((m) => m.para === "5511900000000" && /Aprovar consulta: Maria Silva/.test(m.texto))).toBe(true);
+
+    // Enquanto pendente, o horário continua oferecido a outros clientes.
+    const sonda = claudeFalso(() => [{ ferramenta: "consultar_horarios", args: { dias: 3 } }]);
+    const { at: at3 } = montar(sonda.client);
+    await at3.receber(escritorio, msg("e outro cliente?", { chatId: "5511911112222" }));
+    await at3.ocioso();
+    expect(sonda.resultados[0]).toContain(horario);
+
+    const r = await aprovar(wa);
+    expect(r.avisos).toEqual([]);
     const tipos = (await pool.query("SELECT tipo, status FROM followups ORDER BY tipo")).rows;
     expect(tipos).toEqual([
       { tipo: "lead_sem_resposta", status: "cancelado" },
+      { tipo: "lead_sem_resposta", status: "pendente" }, // do outro cliente
       { tipo: "lembrete_advogado", status: "pendente" },
       { tipo: "lembrete_consulta", status: "pendente" },
       { tipo: "pos_consulta", status: "pendente" },
     ]);
-    const c = (await pool.query("SELECT status, nome FROM contatos")).rows[0];
+    const c = (await pool.query("SELECT status, nome FROM contatos WHERE wa_id = '5511988887777'")).rows[0];
     expect(c).toEqual({ status: "agendado", nome: "Maria Silva" });
+    expect(wa.enviados.at(-1)).toMatchObject({ para: "5511988887777" });
+    expect(wa.enviados.at(-1)!.texto).toMatch(/^Olá, Maria! Sua consulta com Dra\. Ana está confirmada: .*presencial, no endereço Rua A, 1/);
+    expect((await pool.query("SELECT status, agendamento_id FROM pedidos_consulta")).rows[0]).toMatchObject({ status: "aprovado", agendamento_id: expect.any(Number) });
 
-    // Mesmo horário de novo: recusado
-    const fake3 = claudeFalso(() => [{ ferramenta: "agendar_consulta", args: { inicio: horario, modalidade: "presencial", nome_cliente: "Outro" } }]);
-    const { at: at3 } = montar(fake3.client);
-    await at3.receber(escritorio, msg("e outro no mesmo horário"));
-    await at3.ocioso();
+    // Mesmo horário de novo: agora está ocupado
+    const fake3 = claudeFalso(() => [{ ferramenta: "pedir_consulta", args: { inicio: horario, modalidade: "presencial", nome_cliente: "Outro" } }]);
+    const { at: at4 } = montar(fake3.client);
+    await at4.receber(escritorio, msg("e outro no mesmo horário", { chatId: "5511911112222" }));
+    await at4.ocioso();
     expect(fake3.resultados[0]).toMatch(/não está mais disponível/);
   });
 
@@ -327,11 +354,13 @@ d("fluxo completo", () => {
     expect(sonda2.resultados[0]).not.toContain(primeiro);
 
     const segundo = sonda2.resultados[0].split("\n")[1].split(" = ")[0];
-    const ag = claudeFalso(() => [{ ferramenta: "agendar_consulta", args: { inicio: segundo, modalidade: "presencial", nome_cliente: "Maria" } }]);
-    const { at: at3 } = montar(ag.client, google);
+    const ag = claudeFalso(() => [{ ferramenta: "pedir_consulta", args: { inicio: segundo, modalidade: "presencial", nome_cliente: "Maria" } }]);
+    const { wa, at: at3 } = montar(ag.client, google);
     await at3.receber(escritorio, msg("pode ser"));
     await at3.ocioso();
-    expect(ag.resultados[0]).toMatch(/^Agendado/);
+    expect(ag.resultados[0]).toMatch(/^Pedido #/);
+    expect(google.eventos.size).toBe(1); // só a audiência: pedido não vai para o Google
+    await aprovar(wa, google);
     const linha = (await pool.query("SELECT id, google_event_id FROM agendamentos")).rows[0];
     expect(google.eventos.has(linha.google_event_id)).toBe(true);
 
@@ -343,7 +372,7 @@ d("fluxo completo", () => {
     expect(google.eventos.has(linha.google_event_id)).toBe(false);
   });
 
-  it("se o Google falhar ao criar o evento, a consulta fica marcada e o advogado é avisado", async () => {
+  it("se o Google falhar ao criar o evento na aprovação, a consulta fica marcada e o painel avisa", async () => {
     const google = new AgendaMemoria();
     google.criarEvento = async () => { throw new Error("Google fora do ar"); };
     const sonda = claudeFalso(() => [{ ferramenta: "consultar_horarios", args: { dias: 3 } }]);
@@ -352,12 +381,12 @@ d("fluxo completo", () => {
     await at.ocioso();
     const horario = sonda.resultados[0].split("\n")[1].split(" = ")[0];
 
-    const ag = claudeFalso(() => [{ ferramenta: "agendar_consulta", args: { inicio: horario, modalidade: "presencial", nome_cliente: "Maria" } }]);
+    const ag = claudeFalso(() => [{ ferramenta: "pedir_consulta", args: { inicio: horario, modalidade: "presencial", nome_cliente: "Maria" } }]);
     const { wa, at: at2 } = montar(ag.client, google);
     await at2.receber(escritorio, msg("pode ser"));
     await at2.ocioso();
-    expect(ag.resultados[0]).toMatch(/^Agendado/);
+    const r = await aprovar(wa, google);
     expect((await pool.query("SELECT google_event_id FROM agendamentos")).rows).toEqual([{ google_event_id: null }]);
-    expect(wa.enviados.some((m) => m.para === "5511900000000" && /Google Agenda/.test(m.texto))).toBe(true);
+    expect(r.avisos.join()).toMatch(/Google Agenda/);
   });
 });

@@ -7,7 +7,7 @@ import { createInterface } from "node:readline/promises";
 import { responder } from "./agente.js";
 import { AgendaMemoria } from "./calendario.js";
 import { dividirEmMensagens } from "./uazapi.js";
-import type { Agendamento, Contato, Escritorio, Repositorio } from "./tipos.js";
+import type { Agendamento, Contato, Escritorio, PedidoConsulta, Repositorio } from "./tipos.js";
 
 const escritorio: Escritorio = {
   id: 1,
@@ -37,6 +37,7 @@ const contato: Contato = {
 };
 
 const agendamentos: Agendamento[] = [];
+const pedidos: PedidoConsulta[] = [];
 const repo: Repositorio = {
   async atualizarLead(_id, dados) {
     Object.assign(contato, Object.fromEntries(Object.entries(dados).filter(([, v]) => v !== undefined)));
@@ -57,6 +58,21 @@ const repo: Repositorio = {
     ag.status = "cancelado";
     console.log(`   \x1b[2m[agenda] consulta #${id} cancelada\x1b[0m`);
     return { googleEventId: null };
+  },
+  async criarPedido(p) {
+    pedidos.forEach((x) => { if (x.status === "pendente") x.status = "cancelado"; });
+    const pd: PedidoConsulta = { id: pedidos.length + 1, inicio: p.inicio, fim: p.fim, modalidade: p.modalidade, status: "pendente", expira_em: p.expiraEm };
+    pedidos.push(pd);
+    console.log(`   \x1b[2m[pedido] #${pd.id} aguardando aprovação até ${p.expiraEm.toISOString()}\x1b[0m`);
+    return pd;
+  },
+  async ultimoPedido() {
+    return pedidos.filter((p) => p.status !== "cancelado").at(-1) ?? null;
+  },
+  async cancelarPedido() {
+    const p = pedidos.find((x) => x.status === "pendente");
+    if (p) p.status = "cancelado";
+    return !!p;
   },
   async pausarBot(_c, motivo) {
     contato.bot_pausado = true;
@@ -80,7 +96,10 @@ while (true) {
   historico.push({ role: "user", content: entrada });
   const r = await responder({
     client, escritorio, contato, historico, conversaNova: historico.length === 1, agora: new Date(), agenda, repo,
-    efeitos: { alertarAdvogado: async (t) => console.log(`   \x1b[33m[alerta ao advogado] ${t}\x1b[0m`) },
+    efeitos: {
+      alertarAdvogado: async (t) => console.log(`   \x1b[33m[alerta ao advogado] ${t}\x1b[0m`),
+      avisarPedido: async (a) => console.log(`   \x1b[33m[push ao advogado] ${a.titulo}: ${a.corpo}\x1b[0m`),
+    },
   });
   if (r.texto) {
     historico.push({ role: "assistant", content: r.texto });

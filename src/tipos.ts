@@ -22,6 +22,8 @@ export interface Escritorio {
   fuso_offset: string; // "-03:00"
   google_calendar_id: string | null;
   instrucoes_extras: string | null;
+  /** Mensagem ao cliente quando o pedido de consulta é recusado ou expira (null = texto padrão). */
+  msg_pedido_nao_confirmado?: string | null;
 }
 
 export type StatusContato = "novo" | "qualificado" | "agendado" | "cliente" | "perdido";
@@ -50,6 +52,17 @@ export interface Agendamento {
   status: "agendado" | "cancelado" | "realizado" | "faltou";
 }
 
+/** Consulta pedida pela assistente, à espera da aprovação do advogado. Não reserva o horário. */
+export interface PedidoConsulta {
+  id: number;
+  inicio: Date;
+  fim: Date;
+  modalidade: "presencial" | "online";
+  status: "pendente" | "aprovado" | "recusado" | "expirado" | "cancelado";
+  expira_em: Date;
+  decidido_em?: Date | null;
+}
+
 export interface Intervalo {
   inicio: Date;
   fim: Date;
@@ -72,9 +85,20 @@ export interface Repositorio {
   }): Promise<Agendamento>;
   cancelarAgendamento(contatoId: number, agendamentoId: number): Promise<{ googleEventId: string | null } | null>;
   pausarBot(contatoId: number, motivo: string): Promise<void>;
+  /** Registra o pedido (substitui um pedido em aberto do mesmo cliente). */
+  criarPedido(p: {
+    escritorioId: number; contatoId: number; inicio: Date; fim: Date;
+    modalidade: "presencial" | "online"; nomeCliente: string; expiraEm: Date;
+  }): Promise<PedidoConsulta>;
+  /** Pedido mais recente do cliente nos últimos 30 dias (para a assistente saber em que pé está). */
+  ultimoPedido(contatoId: number): Promise<PedidoConsulta | null>;
+  /** Desiste do pedido em aberto. Retorna false se não havia. */
+  cancelarPedido(contatoId: number): Promise<boolean>;
 }
 
 /** Ações de efeito externo disparadas pelas ferramentas. */
 export interface Efeitos {
   alertarAdvogado(texto: string): Promise<void>;
+  /** Avisa o advogado, na hora, que há um pedido para aprovar (push; sem push, WhatsApp pessoal). */
+  avisarPedido(aviso: { titulo: string; corpo: string; validadeSeg: number }): Promise<void>;
 }

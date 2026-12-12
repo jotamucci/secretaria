@@ -1,7 +1,7 @@
 // Acesso ao Postgres.
 
 import pg from "pg";
-import type { Agendamento, Contato, Escritorio, Repositorio } from "./tipos.js";
+import type { Agendamento, Contato, Escritorio, PedidoConsulta, Repositorio } from "./tipos.js";
 
 export const HORAS = 3_600_000;
 
@@ -31,7 +31,13 @@ export interface MensagemHistorico {
 export interface OpcoesBanco {
   /** Avisado quando um lembrete ao advogado é programado (o servidor usa para não chegar atrasado). */
   aoProgramarLembreteAdvogado?: (quando: Date) => void;
+  /** Avisado quando um pedido de consulta é criado, com o prazo dele (o servidor usa para expirar na hora). */
+  aoCriarPedido?: (expiraEm: Date) => void;
 }
+
+export type StatusPedido = PedidoConsulta["status"];
+export type LinhaPedido = PedidoConsulta & { escritorio_id: number; contato_id: number; nome_cliente: string; agendamento_id: number | null };
+const COLUNAS_PEDIDO = "id, escritorio_id, contato_id, inicio, fim, modalidade, nome_cliente, status, expira_em, agendamento_id, decidido_em";
 
 /** Programa o lembrete ao advogado de uma consulta, se o escritório o usa e ainda há tempo. Retorna o horário ou null. */
 const SQL_LEMBRETE_ADVOGADO = `
@@ -215,6 +221,77 @@ export class Banco implements Repositorio {
     await this.pool.query("UPDATE contatos SET bot_pausado = TRUE, motivo_pausa = $2, ultima_msg_humano_em = NULL WHERE id = $1", [contatoId, motivo]);
   }
 
+  // ---- Pedidos de consulta (aguardando o advogado) ----
+
+  async criarPedido(p: {
+    escritorioId: number; contatoId: number; inicio: Date; fim: Date; modalidade: "presencial" | "online"; nomeCliente: string; expiraEm: Date;
+  }): Promise<PedidoConsulta> {
+    const cli = await this.pool.connect();
+    try {
+      await cli.query("BEGIN");
+      await cli.query("UPDATE pedidos_consulta SET status = 'cancelado', decidido_em = now() WHERE contato_id = $1 AND status = 'pendente'", [p.contatoId]);
+      const r = await cli.query(
+        `INSERT INTO pedidos_consulta (escritorio_id, contato_id, inicio, fim, modalidade, nome_cliente, expira_em)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING ${COLUNAS_PEDIDO}`,
+        [p.escritorioId, p.contatoId, p.inicio, p.fim, p.modalidade, p.nomeCliente, p.expiraEm],
+      );
+      // Já pediu consulta: não faz sentido cobrar retorno.
+      await cli.query(
+        "UPDATE followups SET status = 'cancelado' WHERE contato_id = $1 AND tipo = 'lead_sem_resposta' AND status = 'pendente'",
+        [p.contatoId],
+      );
+      await cli.query("COMMIT");
+      this.opcoes.aoCriarPedido?.(r.rows[0].expira_em);
+      return r.rows[0];
+    } catch (e) {
+      await cli.query("ROLLBACK");
+      throw e;
+    } finally {
+      cli.release();
+    }
+  }
+
+  async ultimoPedido(contatoId: number): Promise<PedidoConsulta | null> {
+    const r = await this.pool.query(
+      `SELECT ${COLUNAS_PEDIDO} FROM pedidos_consulta WHERE contato_id = $1 AND status <> 'cancelado' AND criado_em > now() - interval '30 days'
+       ORDER BY id DESC LIMIT 1`,
+      [contatoId],
+    );
+    return r.rows[0] ?? null;
+  }
+
+  async cancelarPedido(contatoId: number): Promise<boolean> {
+    const r = await this.pool.query(
+      "UPDATE pedidos_consulta SET status = 'cancelado', decidido_em = now() WHERE contato_id = $1 AND status = 'pendente'",
+      [contatoId],
+    );
+    return (r.rowCount ?? 0) > 0;
+  }
+
+  async pedido(id: number): Promise<LinhaPedido | null> {
+    return (await this.pool.query(`SELECT ${COLUNAS_PEDIDO} FROM pedidos_consulta WHERE id = $1`, [id])).rows[0] ?? null;
+  }
+
+  /** Troca o status de um pedido que ainda está como `de`. Retorna null se outro processo já decidiu. */
+  async mudarStatusPedido(id: number, de: StatusPedido, para: StatusPedido, agendamentoId: number | null = null): Promise<LinhaPedido | null> {
+    const r = await this.pool.query(
+      `UPDATE pedidos_consulta SET status = $3, decidido_em = CASE WHEN $3 = 'pendente' THEN NULL ELSE now() END,
+         agendamento_id = COALESCE($4, agendamento_id)
+       WHERE id = $1 AND status = $2 RETURNING ${COLUNAS_PEDIDO}`,
+      [id, de, para, agendamentoId],
+    );
+    return r.rows[0] ?? null;
+  }
+
+  /** Pedidos em aberto cujo prazo já passou. */
+  async pedidosVencidos(limite = 50): Promise<number[]> {
+    const r = await this.pool.query(
+      "SELECT id FROM pedidos_consulta WHERE status = 'pendente' AND expira_em <= now() ORDER BY expira_em LIMIT $1",
+      [limite],
+    );
+    return r.rows.map((x) => x.id);
+  }
+
   // ---- Follow-up ----
 
   /** Agenda uma cobrança de retorno para lead que ainda não marcou consulta. */
@@ -276,6 +353,14 @@ export class Banco implements Repositorio {
   /** Horário do próximo lembrete ao advogado ainda pendente (null se não há). */
   async proximoLembreteAdvogado(): Promise<Date | null> {
     const r = await this.pool.query("SELECT min(executar_em) AS m FROM followups WHERE tipo = 'lembrete_advogado' AND status = 'pendente'");
+    return r.rows[0]?.m ?? null;
+  }
+
+  /** O que vence primeiro: um lembrete ao advogado ou o prazo de um pedido de consulta (null se nada). */
+  async proximoPrazoUrgente(): Promise<Date | null> {
+    const r = await this.pool.query(`SELECT least(
+      (SELECT min(executar_em) FROM followups WHERE tipo = 'lembrete_advogado' AND status = 'pendente'),
+      (SELECT min(expira_em) FROM pedidos_consulta WHERE status = 'pendente')) AS m`);
     return r.rows[0]?.m ?? null;
   }
 
